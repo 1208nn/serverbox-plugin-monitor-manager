@@ -16,11 +16,13 @@ const INSTALL_URL: &str =
     "https://raw.githubusercontent.com/lollipopkit/ServerBox/main/monitor/install.sh";
 
 const DETECT: &str = r#"set -u
+me=$(id -un)
 resolve() {
   case "$1" in
     system) target_out=system; owner=root; mode=system
             unit=/etc/systemd/system/server_box_monitor.service; dir=/opt/server-box-monitor ;;
-    openrc) target_out=openrc; owner=root; mode=openrc; unit=; dir=/opt/server-box-monitor ;;
+    openrc) target_out=openrc; owner=root; mode=openrc
+            unit=/etc/init.d/server-box-monitor; dir=/opt/server-box-monitor ;;
     user:*) target_out=$1; owner=${1#user:}; mode=user
             home=$(awk -F: -v u="$owner" '$1==u {print $6; exit}' /etc/passwd)
             dir="$home/.local/share/server-box-monitor"
@@ -42,8 +44,15 @@ installed_for || resolve system
 installed_for || resolve openrc
 installed_for || mode=none
 if [ -n "${unit:-}" ] && [ -f "$unit" ]; then
-  w=$(sed -n 's/^WorkingDirectory=//p' "$unit" 2>/dev/null | head -n1 | tr -d '\r"')
-  [ -n "$w" ] && dir=$w
+  if [ "$mode" = openrc ]; then
+    w=$(sed -n 's/^directory="\(.*\)"$/\1/p' "$unit" 2>/dev/null | head -n1)
+    [ -n "$w" ] && dir=$w
+    o=$(sed -n 's/^command_user="\(.*\)"$/\1/p' "$unit" 2>/dev/null | head -n1)
+    [ -n "$o" ] && owner=$o
+  else
+    w=$(sed -n 's/^WorkingDirectory=//p' "$unit" 2>/dev/null | head -n1 | tr -d '\r"')
+    [ -n "$w" ] && dir=$w
+  fi
 fi
 running=0
 case "$mode" in
@@ -58,7 +67,12 @@ case "$mode" in
 esac
 tailscale=0
 command -v tailscale >/dev/null 2>&1 && tailscale=1
-printf 'mode=%s\ntarget=%s\ndir=%s\nrunning=%s\ntailscale=%s\n' "$mode" "$target_out" "$dir" "$running" "$tailscale"
+init=none
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then init=systemd
+elif command -v rc-update >/dev/null 2>&1 && command -v rc-service >/dev/null 2>&1 &&
+     command -v openrc-run >/dev/null 2>&1; then init=openrc
+fi
+printf 'mode=%s\ntarget=%s\ndir=%s\nowner=%s\nrunning=%s\ntailscale=%s\ninit=%s\nme=%s\n' "$mode" "$target_out" "$dir" "$owner" "$running" "$tailscale" "$init" "$me"
 "#;
 
 /// First stdin line is the config path; prints the two values the panel shows.
@@ -478,7 +492,7 @@ fn parse_initial(text: &str) -> Option<String> {
 }
 
 fn is_allow_insecure(line: &str) -> bool {
-    let line = line.trim_start_matches('#').trim();
+    let line = line.trim_start().trim_start_matches('#').trim();
     line.strip_prefix("allow_insecure")
         .is_some_and(|rest| rest.trim_start().starts_with('='))
 }
@@ -507,10 +521,13 @@ mod wasm {
         mode: String,
         target: String,
         dir: String,
+        owner: String,
         running: bool,
         port: u16,
         insecure: bool,
         tailscale: bool,
+        init: String,
+        me: String,
     }
 
     fn t() -> T {
@@ -548,12 +565,23 @@ mod wasm {
             .unwrap_or_default()
     }
 
+    fn needs_root(target: &str) -> bool {
+        target != "user"
+    }
+
+    fn config_path(status: &Status) -> String {
+        format!("{}/config.toml", status.dir.trim_end_matches('/'))
+    }
+
     fn exec(script: &str, stdin: Option<&str>, as_root: bool) -> Result<Output, Error> {
-        let stdin = stdin.map(str::as_bytes);
-        let out = match (as_root, stdin) {
-            (true, Some(input)) => root::exec_stdin(script, input),
-            (true, None) => root::exec(script),
-            (false, _) => shell::exec(script, stdin),
+        let input = stdin.map(str::as_bytes);
+        let out = if as_root {
+            match input {
+                Some(bytes) => root::exec_stdin(script, bytes),
+                None => root::exec(script),
+            }
+        } else {
+            shell::exec(script, input)
         }
         .map_err(|e| Error::Unavailable(format!("{e:?}")))?;
         if out.status != 0 {
@@ -574,23 +602,30 @@ mod wasm {
             mode: field(&parsed, "mode").to_string(),
             target: field(&parsed, "target").to_string(),
             dir: field(&parsed, "dir").to_string(),
+            owner: field(&parsed, "owner").to_string(),
             running: field(&parsed, "running") == "1",
             // Cached, because reading them needs the file owner: see `cache_config`.
             port: stored("port").parse().unwrap_or(3770),
             insecure: stored("insecure") == "1",
             tailscale: field(&parsed, "tailscale") == "1",
+            init: field(&parsed, "init").to_string(),
+            me: field(&parsed, "me").to_string(),
         }
+    }
+
+    fn installed_status() -> Option<Status> {
+        let status = detect();
+        (status.mode != "none").then_some(status)
     }
 
     /// Reads port and plaintext-HTTP state as the file owner and keeps them in
     /// the store; the 5s poll then repeats them from there.
     fn cache_config() {
-        let status = detect();
-        if status.mode == "none" {
+        let Some(status) = installed_status() else {
             return;
-        }
-        let stdin = format!("{}/config.toml\n", status.dir.trim_end_matches('/'));
-        let Ok(out) = exec(READ_CONFIG, Some(&stdin), status.target != "user") else {
+        };
+        let stdin = format!("{}\n", config_path(&status));
+        let Ok(out) = exec(READ_CONFIG, Some(&stdin), needs_root(&status.target)) else {
             return;
         };
         let text = String::from_utf8_lossy(&out.stdout);
@@ -619,15 +654,22 @@ mod wasm {
 
     fn restart(target: &str) -> Result<(), Error> {
         let script = match target {
-            "system" => RESTART_SYSTEM.to_string(),
-            "openrc" => RESTART_OPENRC.to_string(),
-            "user" => RESTART_USER.to_string(),
-            other => format!(
-                "set -eu\nuid=$(id -u {user})\nrunuser -u {user} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart server_box_monitor.service\n",
-                user = shq(other.trim_start_matches("user:"))
-            ),
+            "system" => RESTART_SYSTEM,
+            "openrc" => RESTART_OPENRC,
+            "user" => RESTART_USER,
+            other => {
+                let user = shq(other.trim_start_matches("user:"));
+                return exec(
+                    &format!(
+                        "set -eu\nuid=$(id -u {user})\nrunuser -u {user} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart server_box_monitor.service\n"
+                    ),
+                    None,
+                    true,
+                )
+                .map(|_| ());
+            }
         };
-        exec(&script, None, target != "user").map(|_| ())
+        exec(script, None, needs_root(target)).map(|_| ())
     }
 
     /// `tailscale serve` on the monitor port; needs root, so the host asks for
@@ -654,17 +696,16 @@ mod wasm {
     }
 
     fn toggle_insecure(t: &T) -> Result<UiActionResult, Error> {
-        let status = detect();
-        if status.mode == "none" {
+        let Some(status) = installed_status() else {
             return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
-        }
-        let root_mode = status.target != "user";
-        let path = format!("{}/config.toml", status.dir.trim_end_matches('/'));
-        let current = exec(&format!("cat {}", shq(&path)), None, root_mode)?;
+        };
+        let as_root = needs_root(&status.target);
+        let path = config_path(&status);
+        let current = exec(&format!("cat {}", shq(&path)), None, as_root)?;
         let text = String::from_utf8_lossy(&current.stdout).to_string();
         let target_value = !status.insecure;
         let new = format!("{path}\n{}", set_insecure(&text, target_value));
-        exec(WRITE_CONFIG, Some(&new), root_mode)?;
+        exec(WRITE_CONFIG, Some(&new), as_root)?;
         put("insecure", if target_value { "1" } else { "0" });
         restart(&status.target)?;
         Ok(UiActionResult::new()
@@ -673,25 +714,34 @@ mod wasm {
     }
 
     fn reset_password(args: &Value, t: &T) -> Result<UiActionResult, Error> {
-        let status = detect();
-        if status.mode == "none" {
+        let Some(status) = installed_status() else {
             return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
-        }
+        };
         let password = args["draftPassword"].as_str().unwrap_or_default().to_string();
         if password.len() < 8 {
             return Ok(UiActionResult::new().toast(UiTone::Danger, t.empty_password()));
         }
-        let run = match status.target.strip_prefix("user:") {
-            Some(user) if valid_user(user) => {
-                format!("runuser -u {} -- env SBM_PW=\"$pw\"", shq(user))
-            }
-            _ => "SBM_PW=\"$pw\"".to_string(),
+        let run_user = status
+            .target
+            .strip_prefix("user:")
+            .filter(|user| valid_user(user))
+            .or_else(|| {
+                (status.mode == "openrc" && status.owner != "root" && valid_user(&status.owner))
+                    .then_some(status.owner.as_str())
+            });
+        let run = match run_user {
+            Some(user) => format!("runuser -u {} -- env SBM_PW=\"$pw\"", shq(user)),
+            None => "SBM_PW=\"$pw\"".to_string(),
         };
         let script = format!(
             "set -eu\nIFS= read -r pw\ncd {}\n{run} {RESET_CMD}\n",
             shq(&status.dir)
         );
-        exec(&script, Some(&format!("{password}\n")), status.target != "user")?;
+        exec(
+            &script,
+            Some(&format!("{password}\n")),
+            needs_root(&status.target),
+        )?;
         Ok(UiActionResult::new()
             .set("draftPassword", "")
             .toast(UiTone::Success, t.done())
@@ -727,29 +777,54 @@ mod wasm {
     }
 
     /// `(script, runs as root)` for the installer, in the requested target.
-    fn install_script(kind: &str, target: &str) -> (String, bool) {
-        let flag = if target == "system" { "--system" } else { "--user" };
+    fn install_script(kind: &str, target: &str, status: &Status) -> (String, bool) {
         let head = format!(
             "set -eu\ntmp=$(mktemp)\ntrap 'rm -f \"$tmp\"' EXIT\ncurl -fsSL {} -o \"$tmp\"\n",
             shq(INSTALL_URL)
         );
-        match target.strip_prefix("user:") {
-            Some(user) if valid_user(user) => (
+        let user_target = target
+            .strip_prefix("user:")
+            .filter(|user| valid_user(user));
+        if status.init == "openrc" {
+            // OpenRC has only root-owned init scripts; --user picks the run
+            // account from SUDO_USER.
+            let (system, owner) = match target {
+                "system" => (true, ""),
+                "user" => (false, status.me.as_str()),
+                "openrc" => (
+                    status.dir.starts_with("/opt/server-box-monitor"),
+                    status.owner.as_str(),
+                ),
+                _ => (false, user_target.unwrap_or_default()),
+            };
+            let mut script = head;
+            if !system && !owner.is_empty() {
+                script.push_str(&format!("SUDO_USER={} ", shq(owner)));
+            }
+            script.push_str(&format!(
+                "sh \"$tmp\" {kind} {}\n",
+                if system { "--system" } else { "--user" }
+            ));
+            return (script, true);
+        }
+        if let Some(user) = user_target {
+            return (
                 format!(
                     "{head}home=$(awk -F: -v u={} '$1==u {{print $6; exit}}' /etc/passwd)\n\
                      [ -n \"$home\" ] || {{ echo 'unknown user' >&2; exit 2; }}\n\
                      chmod 644 \"$tmp\"\n\
-                     runuser -u {} -- env HOME=\"$home\" sh \"$tmp\" {kind} {flag}\n",
+                     runuser -u {} -- env HOME=\"$home\" sh \"$tmp\" {kind} --user\n",
                     shq(user),
                     shq(user)
                 ),
                 true,
-            ),
-            _ => (
-                format!("{head}sh \"$tmp\" {kind} {flag}\n"),
-                target == "system",
-            ),
+            );
         }
+        let flag = if target == "system" { "--system" } else { "--user" };
+        (
+            format!("{head}sh \"$tmp\" {kind} {flag}\n"),
+            target == "system",
+        )
     }
 
     fn capture_initial(target: &str) {
@@ -757,7 +832,7 @@ mod wasm {
             return;
         };
         let stdin = format!("{dir}\n");
-        let Ok(out) = exec(TAKE_CREDENTIALS, Some(&stdin), target != "user") else {
+        let Ok(out) = exec(TAKE_CREDENTIALS, Some(&stdin), needs_root(target)) else {
             return;
         };
         if let Some(password) = parse_initial(&String::from_utf8_lossy(&out.stdout)) {
@@ -766,7 +841,7 @@ mod wasm {
     }
 
     fn run_job(kind: &str, target: &str, purge: bool, t: &T) -> Result<String, Error> {
-        let (script, as_root) = install_script(kind, target);
+        let (script, as_root) = install_script(kind, target, &detect());
         // Detection keys on the unit, which the uninstaller deletes.
         let purge_dir = if kind == "uninstall" && purge { app_dir(target) } else { None };
         let code = if as_root {
@@ -810,10 +885,7 @@ mod wasm {
                 let home = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 Some(format!("{home}/.local/share/server-box-monitor"))
             }
-            _ => {
-                let status = detect();
-                (status.mode != "none").then_some(status.dir)
-            }
+            _ => installed_status().map(|status| status.dir),
         }
     }
 
@@ -843,7 +915,7 @@ mod wasm {
                 .open_sheet("install_mode")),
             "install_for_user" => {
                 let target = match args["user"].as_str() {
-                    Some(user) if !user.is_empty() => format!("user:{user}"),
+                    Some(user) if valid_user(user) => format!("user:{user}"),
                     _ => "user".to_string(),
                 };
                 Ok(start_job(&target, "install", false, &t))
@@ -868,10 +940,9 @@ mod wasm {
             }
             "toggle_insecure" => toggle_insecure(&t),
             "serve_on" | "serve_off" => {
-                let status = detect();
-                if status.mode == "none" {
+                let Some(status) = installed_status() else {
                     return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
-                }
+                };
                 set_serve(status.port, action_id == "serve_on")?;
                 Ok(UiActionResult::new()
                     .close_sheet()
@@ -955,6 +1026,8 @@ mod tests {
     fn uncomments_the_key_when_it_is_disabled_by_default() {
         let input = "[remote_access]\n# allow_insecure = false\n";
         assert!(set_insecure(input, true).contains("allow_insecure = true"));
+        let indented = "[remote_access]\n  # allow_insecure = false\n";
+        assert!(set_insecure(indented, true).contains("allow_insecure = true"));
     }
 
     #[test]
