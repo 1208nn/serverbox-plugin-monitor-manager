@@ -1,0 +1,33 @@
+{
+  "publisher": "shy",
+  "name": "monitor_manager",
+  "version": "0.1.0",
+  "api": 2,
+  "kind": "wasm",
+  "title": {
+    "en": "Monitor Manager",
+    "zh": "Monitor 管理器"
+  },
+  "description": {
+    "en": "Install, upgrade and configure the ServerBox Monitor on this server.",
+    "zh": "在本机安装、升级和配置 ServerBox Monitor。"
+  },
+  "glyph": "dashboard",
+  "tone": "teal",
+  "permissions": [
+    "process",
+    "root"
+  ],
+  "keywords": [
+    "monitor",
+    "serverbox",
+    "install"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cardSlot": "card",
+  "hosts": [
+    "app"
+  ]
+}

@@ -1,0 +1,20 @@
+package shy:monitor-manager@0.1.0;
+
+interface jobs {
+  use sbm:app/types@0.1.0.{error};
+
+  /// `mode` is `user` or `system`.
+  install: func(mode: string) -> result<string, error>;
+  uninstall: func(mode: string, purge: bool) -> result<string, error>;
+  upgrade: func(mode: string) -> result<string, error>;
+}
+
+world plugin {
+  import sbm:app/host@0.1.0;
+  import sbm:app/shell@0.1.0;
+  import sbm:app/root@0.1.0;
+  import sbm:app/job@0.1.0;
+  import sbm:app/store@0.1.0;
+  export sbm:app/ui@0.1.0;
+  export jobs;
+}
