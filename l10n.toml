@@ -1,3 +1,6 @@
+# Localization catalog for `shy.monitor_manager`.
+# Loaded at compile time by `sbm_plugin_sdk::define_l10n!("l10n.toml")`.
+
 [title]
 en = "Monitor Manager"
 zh = "Monitor 管理器"
