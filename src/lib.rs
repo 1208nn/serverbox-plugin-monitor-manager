@@ -19,15 +19,15 @@ const DETECT: &str = r#"set -u
 me=$(id -un)
 resolve() {
   case "$1" in
-    system) target_out=system; owner=root; mode=system
-            unit=/etc/systemd/system/server_box_monitor.service; dir=/opt/server-box-monitor ;;
-    openrc) target_out=openrc; owner=root; mode=openrc
-            unit=/etc/init.d/server-box-monitor; dir=/opt/server-box-monitor ;;
+    system) target_out=system; owner=root; mode=system; dir=/opt/server-box-monitor
+            unit=/etc/systemd/system/server_box_monitor.service ;;
+    openrc) target_out=openrc; owner=root; mode=openrc; dir=/opt/server-box-monitor
+            unit=/etc/init.d/server-box-monitor ;;
     user:*) target_out=$1; owner=${1#user:}; mode=user
             home=$(awk -F: -v u="$owner" '$1==u {print $6; exit}' /etc/passwd)
             dir="$home/.local/share/server-box-monitor"
             unit="$home/.config/systemd/user/server_box_monitor.service" ;;
-    *) target_out=user; owner=$(id -un); mode=user
+    *) target_out=user; owner=$me; mode=user
        dir="${XDG_DATA_HOME:-$HOME/.local/share}/server-box-monitor"
        unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/server_box_monitor.service" ;;
   esac
@@ -38,37 +38,26 @@ installed_for() {
     *) [ -n "${unit:-}" ] && [ -f "${unit:-}" ] ;;
   esac
 }
-resolve "${TARGET:-}"
-installed_for || resolve ""
-installed_for || resolve system
-installed_for || resolve openrc
+for t in "${TARGET:-}" "" system openrc; do resolve "$t"; installed_for && break; done
 installed_for || mode=none
 if [ -n "${unit:-}" ] && [ -f "$unit" ]; then
   if [ "$mode" = openrc ]; then
-    w=$(sed -n 's/^directory="\(.*\)"$/\1/p' "$unit" 2>/dev/null | head -n1)
-    [ -n "$w" ] && dir=$w
-    o=$(sed -n 's/^command_user="\(.*\)"$/\1/p' "$unit" 2>/dev/null | head -n1)
-    [ -n "$o" ] && owner=$o
+    w=$(sed -n 's/^directory="\(.*\)"$/\1/p' "$unit" 2>/dev/null | head -n1); [ -n "$w" ] && dir=$w
+    o=$(sed -n 's/^command_user="\(.*\)"$/\1/p' "$unit" 2>/dev/null | head -n1); [ -n "$o" ] && owner=$o
   else
-    w=$(sed -n 's/^WorkingDirectory=//p' "$unit" 2>/dev/null | head -n1 | tr -d '\r"')
-    [ -n "$w" ] && dir=$w
+    w=$(sed -n 's/^WorkingDirectory=//p' "$unit" 2>/dev/null | head -n1 | tr -d '\r"'); [ -n "$w" ] && dir=$w
   fi
 fi
 running=0
 case "$mode" in
   user)
-    if [ "$owner" = "$(id -un)" ]; then
+    if [ "$owner" = "$me" ]; then
       XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user is-active --quiet server_box_monitor.service && running=1
     else
       pgrep -u "$owner" -f server_box_monitor >/dev/null 2>&1 && running=1
     fi ;;
   system) systemctl is-active --quiet server_box_monitor.service && running=1 ;;
-  openrc)
-    if rc-service server-box-monitor status >/dev/null 2>&1; then
-      running=1
-    elif pgrep -u "$owner" -f server_box_monitor >/dev/null 2>&1; then
-      running=1
-    fi ;;
+  openrc) { rc-service server-box-monitor status || pgrep -u "$owner" -f server_box_monitor; } >/dev/null 2>&1 && running=1 ;;
 esac
 tailscale=0
 command -v tailscale >/dev/null 2>&1 && tailscale=1
@@ -145,14 +134,7 @@ struct T(Lang);
 
 macro_rules! messages {
     ($($name:ident = ($en:literal, $zh:literal)),* $(,)?) => {
-        impl T {
-            $(
-                #[inline]
-                fn $name(&self) -> &'static str {
-                    self.s($en, $zh)
-                }
-            )*
-        }
+        impl T { $(fn $name(&self) -> &'static str { self.s($en, $zh) })* }
     };
 }
 
@@ -163,10 +145,7 @@ messages! {
     upgrade = ("Upgrade", "升级"),
     restart = ("Restart", "重启"),
     install_system = ("Install as a system service", "安装为系统服务"),
-    install_hint = (
-        "Choose the account the Monitor runs as.",
-        "选择 Monitor 以哪个账号运行。"
-    ),
+    install_hint = ("Choose the account the Monitor runs as.", "选择 Monitor 以哪个账号运行。"),
     mode = ("Mode", "形式"),
     state = ("State", "状态"),
     port = ("Port", "端口"),
@@ -182,10 +161,7 @@ messages! {
         "仅用于本身已加密的链路；App 里也要为该服务器允许。"
     ),
     password = ("Reset password", "重置密码"),
-    password_hint = (
-        "Type a new password, or generate one.",
-        "输入新密码，或生成一个。"
-    ),
+    password_hint = ("Type a new password, or generate one.", "输入新密码，或生成一个。"),
     generate = ("Generate", "生成"),
     save = ("Reset", "重置"),
     empty_password = ("Enter or generate a password first", "请先输入或生成密码"),
@@ -193,10 +169,7 @@ messages! {
     done = ("Done", "完成"),
     failed = ("Failed", "失败"),
     refresh = ("Refresh", "刷新"),
-    uninstall_hint = (
-        "Stops the service and removes the program.",
-        "停止服务并删除程序。"
-    ),
+    uninstall_hint = ("Stops the service and removes the program.", "停止服务并删除程序。"),
     purge = ("Also delete its data", "同时删除数据"),
     serve = ("Tailscale HTTPS", "Tailscale HTTPS"),
     serve_hint = (
@@ -237,96 +210,61 @@ impl T {
 // Declarative UI
 // ---------------------------------------------------------------------------
 
+fn btn(id: &str, label: &str, icon: Option<&str>, action: UiActionSpec) -> UiNode {
+    let b = UiNode::button(id, label).action(action);
+    if let Some(i) = icon { b.icon(i) } else { b }.build()
+}
+fn rbtn(id: &str, label: &str, icon: Option<&str>, action: &str) -> UiNode {
+    btn(id, label, icon, UiActionSpec::remote(action))
+}
+fn sbtn(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
+    btn(id, label, Some(icon), UiActionSpec::open_sheet(sheet))
+}
+fn when(key: &str, children: Vec<UiNode>) -> UiNode {
+    UiNode::cond(key).truthy(true).then(children).build()
+}
+fn sheet(title: &str, spacing: f32, children: Vec<UiNode>) -> UiSheetSpec {
+    UiSheetSpec::new(title, UiNode::column(spacing, children))
+}
+
 fn build_spec(lang: Lang) -> UiSpec {
     let t = T(lang);
-
-    let info = UiNode::column(
-        6.0,
-        vec![
-            UiNode::kv_bound(t.mode(), "modeLabel", true),
-            UiNode::kv_bound(t.state(), "stateLabel", false),
-            UiNode::kv_bound(t.port(), "port", true),
-        ],
-    );
-
-    let initial = UiNode::cond("hasInitial")
-        .truthy(true)
-        .then(vec![
-            UiNode::card(
-                Some(t.initial_password()),
-                vec![
-                    UiNode::text("").text_key("initialPassword").monospace(true).build(),
-                    UiNode::row(
-                        8.0,
-                        vec![
-                            UiNode::button("copy_initial", t.copy())
-                                .icon("copy")
-                                .action(UiActionSpec::copy("{{initialPassword}}"))
-                                .build(),
-                            UiNode::button("dismiss_initial", t.dismiss())
-                                .action(UiActionSpec::remote("dismiss_initial"))
-                                .build(),
-                        ],
-                    ),
-                ],
-            ),
-        ])
-        .build();
-
-    let actions = UiNode::cond("installed")
-        .truthy(true)
-        .then(vec![
-            UiNode::row(
-                8.0,
-                vec![
-                    UiNode::button("restart", t.restart())
-                        .icon("power")
-                        .action(UiActionSpec::remote("restart"))
-                        .build(),
-                    UiNode::button("upgrade", t.upgrade())
-                        .icon("refresh")
-                        .action(UiActionSpec::remote("upgrade"))
-                        .build(),
-                ],
-            ),
-            UiNode::switch("allow_http", t.allow_http())
-                .subtitle(t.allow_http_hint())
-                .bind("insecure")
-                .action(UiActionSpec::remote("toggle_insecure"))
-                .build(),
-            UiNode::cond("tailscale")
-                .truthy(true)
-                .then(vec![
-                    UiNode::kv_bound(t.serve(), "serveLabel", false),
-                    UiNode::button("serve", t.serve())
-                        .icon("network")
-                        .action(UiActionSpec::open_sheet("tailscale"))
-                        .build(),
-                ])
-                .build(),
-            UiNode::row(
-                8.0,
-                vec![
-                    UiNode::button("password", t.password())
-                        .icon("key")
-                        .action(UiActionSpec::open_sheet("password"))
-                        .build(),
-                    UiNode::button("uninstall", t.uninstall())
-                        .destructive(true)
-                        .icon("delete")
-                        .action(UiActionSpec::open_sheet("uninstall"))
-                        .build(),
-                ],
-            ),
-        ])
-        .otherwise(vec![
-            UiNode::button("install", t.install())
-                .primary(true)
-                .icon("add")
-                .action(UiActionSpec::remote("install_picker"))
-                .build(),
-        ])
-        .build();
+    let info = UiNode::column(6.0, vec![
+        UiNode::kv_bound(t.mode(), "modeLabel", true),
+        UiNode::kv_bound(t.state(), "stateLabel", false),
+        UiNode::kv_bound(t.port(), "port", true),
+    ]);
+    let initial = when("hasInitial", vec![UiNode::card(Some(t.initial_password()), vec![
+        UiNode::text("").text_key("initialPassword").monospace(true).build(),
+        UiNode::row(8.0, vec![
+            btn("copy_initial", t.copy(), Some("copy"), UiActionSpec::copy("{{initialPassword}}")),
+            rbtn("dismiss_initial", t.dismiss(), None, "dismiss_initial"),
+        ]),
+    ])]);
+    let serve_toggle = UiNode::cond("serve").truthy(true)
+        .then(vec![rbtn("serve_off", t.serve_off(), Some("stop"), "serve_off")])
+        .otherwise(vec![rbtn("serve_on", t.serve_on(), Some("shield"), "serve_on")]).build();
+    let actions = UiNode::cond("installed").truthy(true).then(vec![
+        UiNode::row(8.0, vec![
+            rbtn("restart", t.restart(), Some("power"), "restart"),
+            rbtn("upgrade", t.upgrade(), Some("refresh"), "upgrade"),
+        ]),
+        UiNode::switch("allow_http", t.allow_http())
+            .subtitle(t.allow_http_hint()).bind("insecure")
+            .action(UiActionSpec::remote("toggle_insecure")).build(),
+        when("tailscale", vec![
+            UiNode::kv_bound(t.serve(), "serveLabel", false),
+            sbtn("serve", t.serve(), "network", "tailscale"),
+        ]),
+        UiNode::row(8.0, vec![
+            sbtn("password", t.password(), "key", "password"),
+            UiNode::button("uninstall", t.uninstall()).destructive(true).icon("delete")
+                .action(UiActionSpec::open_sheet("uninstall")).build(),
+        ]),
+    ]).otherwise(vec![
+        UiNode::button("install", t.install()).primary(true).icon("add")
+            .action(UiActionSpec::remote("install_picker")).build(),
+    ]).build();
 
     UiSpec::new(UiNode::column(12.0, vec![info, initial, actions]))
         .state("installed", json!(false))
@@ -342,118 +280,33 @@ fn build_spec(lang: Lang) -> UiSpec {
         .state("userRows", json!([]))
         .state("draftPassword", json!(""))
         .state("purge", json!(false))
-        .sheet(
-            "install_mode",
-            UiSheetSpec::new(
-                t.install(),
-                UiNode::column(
-                    8.0,
-                    vec![
-                        UiNode::text(t.install_hint()).build(),
-                        UiNode::item_list("install_users", "userRows", "id", "title")
-                            .row_action(
-                                UiActionSpec::remote("install_for_user")
-                                    .with_from_row("user", "name"),
-                            )
-                            .build(),
-                        UiNode::button("install_system", t.install_system())
-                            .icon("settings_applications")
-                            .action(UiActionSpec::remote("install_system"))
-                            .build(),
-                    ],
-                ),
-            ),
-        )
-        .sheet(
-            "password",
-            UiSheetSpec::new(
-                t.password(),
-                UiNode::column(
-                    10.0,
-                    vec![
-                        UiNode::text(t.password_hint()).build(),
-                        UiNode::input("draft_password")
-                            .label(t.password())
-                            .bind("draftPassword")
-                            .obscure(true)
-                            .build(),
-                        UiNode::button("generate", t.generate())
-                            .icon("refresh")
-                            .action(UiActionSpec::remote("generate_password"))
-                            .build(),
-                    ],
-                ),
-            )
-            .submit(
-                t.save(),
-                UiActionSpec::remote("reset_password").with_send_keys(["draftPassword"]),
-            ),
-        )
-        .sheet(
-            "tailscale",
-            UiSheetSpec::new(
-                t.serve(),
-                UiNode::column(
-                    8.0,
-                    vec![
-                        UiNode::text(t.serve_hint()).build(),
-                        UiNode::kv_bound(t.serve(), "serveLabel", false),
-                        UiNode::cond("serve")
-                            .truthy(true)
-                            .then(vec![
-                                UiNode::button("serve_off", t.serve_off())
-                                    .icon("stop")
-                                    .action(UiActionSpec::remote("serve_off"))
-                                    .build(),
-                            ])
-                            .otherwise(vec![
-                                UiNode::button("serve_on", t.serve_on())
-                                    .icon("shield")
-                                    .action(UiActionSpec::remote("serve_on"))
-                                    .build(),
-                            ])
-                            .build(),
-                        UiNode::cond("serve")
-                            .truthy(true)
-                            .then(vec![
-                                UiNode::button("copy_serve_url", t.copy_link())
-                                    .icon("copy")
-                                    .action(UiActionSpec::remote("copy_serve_url"))
-                                    .build(),
-                            ])
-                            .build(),
-                    ],
-                ),
-            ),
-        )
-        .sheet(
-            "uninstall",
-            UiSheetSpec::new(
-                t.uninstall(),
-                UiNode::column(
-                    8.0,
-                    vec![
-                        UiNode::text(t.uninstall_hint()).build(),
-                        UiNode::switch("purge", t.purge()).bind("purge").build(),
-                        UiNode::button("uninstall_yes", t.uninstall())
-                            .destructive(true)
-                            .action(
-                                UiActionSpec::remote("start_uninstall").with_send_keys(["purge"]),
-                            )
-                            .build(),
-                    ],
-                ),
-            ),
-        )
-        .init_action("sync")
-        .refresh_action("sync")
-        .poll(5000, "refresh")
-        .header_action(UiHeaderAction::new(
-            "sync",
-            t.refresh(),
-            "refresh",
-            UiActionSpec::remote("sync"),
-        ))
+        .sheet("install_mode", sheet(t.install(), 8.0, vec![
+            UiNode::text(t.install_hint()).build(),
+            UiNode::item_list("install_users", "userRows", "id", "title")
+                .row_action(UiActionSpec::remote("install_for_user").with_from_row("user", "name"))
+                .build(),
+            rbtn("install_system", t.install_system(), Some("settings_applications"), "install_system"),
+        ]))
+        .sheet("password", sheet(t.password(), 10.0, vec![
+            UiNode::text(t.password_hint()).build(),
+            UiNode::input("draft_password").label(t.password())
+                .bind("draftPassword").obscure(true).build(),
+            rbtn("generate", t.generate(), Some("refresh"), "generate_password"),
+        ]).submit(t.save(), UiActionSpec::remote("reset_password").with_send_keys(["draftPassword"])))
+        .sheet("tailscale", sheet(t.serve(), 8.0, vec![
+            UiNode::text(t.serve_hint()).build(),
+            UiNode::kv_bound(t.serve(), "serveLabel", false),
+            serve_toggle,
+            when("serve", vec![rbtn("copy_serve_url", t.copy_link(), Some("copy"), "copy_serve_url")]),
+        ]))
+        .sheet("uninstall", sheet(t.uninstall(), 8.0, vec![
+            UiNode::text(t.uninstall_hint()).build(),
+            UiNode::switch("purge", t.purge()).bind("purge").build(),
+            UiNode::button("uninstall_yes", t.uninstall()).destructive(true)
+                .action(UiActionSpec::remote("start_uninstall").with_send_keys(["purge"])).build(),
+        ]))
+        .init_action("sync").refresh_action("sync").poll(5000, "refresh")
+        .header_action(UiHeaderAction::new("sync", t.refresh(), "refresh", UiActionSpec::remote("sync")))
 }
 
 fn build_card(t: &T, mode: &str, running: bool, port: u16) -> UiNode {
@@ -473,51 +326,31 @@ fn build_card(t: &T, mode: &str, running: bool, port: u16) -> UiNode {
 fn set_insecure(text: &str, on: bool) -> String {
     let value = if on { "allow_insecure = true" } else { "allow_insecure = false" };
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-
-    match lines.iter().position(|line| line.trim() == "[remote_access]") {
-        Some(header) => {
-            let end = lines[header + 1..]
-                .iter()
-                .position(|line| line.trim_start().starts_with('['))
-                .map_or(lines.len(), |offset| header + 1 + offset);
-            match (header + 1..end).find(|&i| is_allow_insecure(&lines[i])) {
-                Some(at) => lines[at] = value.to_string(),
-                None => lines.insert(end, value.to_string()),
-            }
+    if let Some(header) = lines.iter().position(|l| l.trim() == "[remote_access]") {
+        let end = lines[header + 1..].iter().position(|l| l.trim_start().starts_with('['))
+            .map_or(lines.len(), |o| header + 1 + o);
+        match (header + 1..end).find(|&i| is_allow_insecure(&lines[i])) {
+            Some(at) => lines[at] = value.to_string(),
+            None => lines.insert(end, value.to_string()),
         }
-        None => {
-            if lines.last().is_some_and(|line| !line.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push("[remote_access]".to_string());
-            lines.push(value.to_string());
-        }
+    } else {
+        if lines.last().is_some_and(|l| !l.trim().is_empty()) { lines.push(String::new()); }
+        lines.push("[remote_access]".to_string());
+        lines.push(value.to_string());
     }
-
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    format!("{}\n", lines.join("\n"))
 }
 
 /// Whether `[remote_access] allow_insecure` is currently enabled.
 fn insecure_enabled(text: &str) -> bool {
     let mut in_section = false;
-    for line in text.lines() {
+    text.lines().any(|line| {
         let line = line.trim();
-        if line.starts_with('[') {
-            in_section = line == "[remote_access]";
-            continue;
-        }
-        if !in_section || line.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == "allow_insecure" {
-                return value.split_whitespace().next() == Some("true");
-            }
-        }
-    }
-    false
+        if line.starts_with('[') { in_section = line == "[remote_access]"; return false; }
+        in_section && !line.starts_with('#') && line.split_once('=').is_some_and(|(k, v)| {
+            k.trim() == "allow_insecure" && v.split_whitespace().next() == Some("true")
+        })
+    })
 }
 
 /// The file is a short notice with a `password:` line; only that value is
@@ -526,28 +359,21 @@ fn parse_initial(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let (label, value) = line.split_once(':')?;
         let value = value.trim();
-        (label.trim().eq_ignore_ascii_case("password") && !value.is_empty())
-            .then(|| value.to_string())
+        (label.trim().eq_ignore_ascii_case("password") && !value.is_empty()).then(|| value.to_string())
     })
 }
 
 fn is_allow_insecure(line: &str) -> bool {
     let line = line.trim_start().trim_start_matches('#').trim();
-    line.strip_prefix("allow_insecure")
-        .is_some_and(|rest| rest.trim_start().starts_with('='))
+    line.strip_prefix("allow_insecure").is_some_and(|rest| rest.trim_start().starts_with('='))
 }
 
 /// Whether `tailscale serve status --json` exposes HTTPS on [port].
 fn serves_port(json: &str, port: u16) -> bool {
-    let Ok(status) = serde_json::from_str::<Value>(json) else {
-        return false;
-    };
+    let Ok(status) = serde_json::from_str::<Value>(json) else { return false; };
     let port = port.to_string();
-    status["TCP"][port.as_str()]["HTTPS"]
-        .as_bool()
-        .unwrap_or(false)
-        || status["Web"]
-            .as_object()
+    status["TCP"][port.as_str()]["HTTPS"].as_bool().unwrap_or(false)
+        || status["Web"].as_object()
             .is_some_and(|web| web.keys().any(|host| host.ends_with(&format!(":{port}"))))
 }
 
@@ -1094,55 +920,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enables_insecure_in_an_existing_section() {
-        let input = "[server]\nport = 3770\n\n[remote_access]\nallow_insecure = false\n";
-        let out = set_insecure(input, true);
-        assert!(out.contains("allow_insecure = true"));
-        assert!(out.contains("[server]\nport = 3770"));
-    }
-
-    #[test]
-    fn uncomments_the_key_when_it_is_disabled_by_default() {
-        let input = "[remote_access]\n# allow_insecure = false\n";
-        assert!(set_insecure(input, true).contains("allow_insecure = true"));
-        let indented = "[remote_access]\n  # allow_insecure = false\n";
-        assert!(set_insecure(indented, true).contains("allow_insecure = true"));
-    }
-
-    #[test]
-    fn appends_the_key_when_the_section_exists_but_the_key_does_not() {
-        let out = set_insecure("[remote_access]\n# something else\n", true);
-        assert!(out.contains("# something else\nallow_insecure = true"));
-    }
-
-    #[test]
-    fn appends_the_section_when_missing() {
-        let out = set_insecure("[server]\nport = 3770\n", true);
-        assert!(out.contains("[server]\nport = 3770\n\n[remote_access]\nallow_insecure = true\n"));
-    }
-
-    #[test]
-    fn disabling_writes_false() {
-        assert!(set_insecure("[remote_access]\nallow_insecure = true\n", false)
-            .contains("allow_insecure = false"));
-    }
-
-    #[test]
-    fn takes_only_the_password_from_the_credentials_file() {
-        let file = "Initial ServerBox Monitor password\npassword: hunter2xyz\nChange the password, then securely delete this file.\n";
-        assert_eq!(parse_initial(file).as_deref(), Some("hunter2xyz"));
-    }
-
-    #[test]
-    fn ignores_files_without_a_password_line() {
-        assert_eq!(parse_initial("nothing here\n"), None);
-    }
-
-    #[test]
-    fn card_reports_state_without_a_host() {
-        let t = T(Lang::En);
-        assert!(matches!(build_card(&t, "none", false, 3770), UiNode::Card { .. }));
-        assert!(matches!(build_card(&t, "user", true, 3770), UiNode::Card { .. }));
+    fn edits_allow_insecure_in_place() {
+        let out = set_insecure("[server]\nport = 3770\n\n[remote_access]\nallow_insecure = false\n", true);
+        assert!(out.contains("allow_insecure = true") && out.contains("[server]\nport = 3770"));
+        assert!(set_insecure("[remote_access]\n# allow_insecure = false\n", true).contains("allow_insecure = true"));
+        assert!(set_insecure("[remote_access]\n  # allow_insecure = false\n", true).contains("allow_insecure = true"));
+        assert!(set_insecure("[remote_access]\n# something else\n", true).contains("# something else\nallow_insecure = true"));
+        assert!(set_insecure("[server]\nport = 3770\n", true).contains("[server]\nport = 3770\n\n[remote_access]\nallow_insecure = true\n"));
+        assert!(set_insecure("[remote_access]\nallow_insecure = true\n", false).contains("allow_insecure = false"));
     }
 
     #[test]
@@ -1154,12 +939,22 @@ mod tests {
     }
 
     #[test]
-    fn detects_tailscale_serve_for_the_port() {
+    fn parses_password_and_tailscale() {
+        let file = "Initial ServerBox Monitor password\npassword: hunter2xyz\nChange the password, then securely delete this file.\n";
+        assert_eq!(parse_initial(file).as_deref(), Some("hunter2xyz"));
+        assert_eq!(parse_initial("nothing here\n"), None);
         let json = r#"{"TCP":{"3770":{"HTTPS":true}},"Web":{"box.tailnet.ts.net:3770":{"Handlers":{}}}}"#;
         assert!(serves_port(json, 3770));
         assert!(!serves_port(json, 443));
         assert!(!serves_port("{}", 3770));
         assert!(!serves_port("not json", 3770));
         assert!(serves_port(r#"{"Web":{"box.ts.net:443":{}}}"#, 443));
+    }
+
+    #[test]
+    fn card_reports_state_without_a_host() {
+        let t = T(Lang::En);
+        assert!(matches!(build_card(&t, "none", false, 3770), UiNode::Card { .. }));
+        assert!(matches!(build_card(&t, "user", true, 3770), UiNode::Card { .. }));
     }
 }
