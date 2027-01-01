@@ -37,7 +37,11 @@ fn t() -> L10n {
 }
 
 fn stored(key: &str) -> String {
-    kv::bucket("state").get_string(key).ok().flatten().unwrap_or_default()
+    kv::bucket("state")
+        .get_string(key)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn put(key: &str, value: &str) -> Result<(), Error> {
@@ -68,8 +72,12 @@ fn exec(script: &str, stdin: Option<&str>, as_root: bool) -> Result<Output, Erro
         (false, input) => shell::exec(script, input),
     }
     .map_err(|e| Error::Unavailable(format!("{e:?}")))?;
-    if out.status == 0 { return Ok(out); }
-    Err(Error::Internal(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+    if out.status == 0 {
+        return Ok(out);
+    }
+    Err(Error::Internal(
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
 }
 
 fn detect() -> Result<Status, Error> {
@@ -79,7 +87,9 @@ fn detect() -> Result<Status, Error> {
     let out = exec(&script, None, false)?;
     let parsed = String::from_utf8_lossy(&out.stdout);
     let mode = field(&parsed, "mode");
-    if mode.is_empty() { return Err(Error::Unavailable("missing Monitor status".into())); }
+    if mode.is_empty() {
+        return Err(Error::Unavailable("missing Monitor status".into()));
+    }
     Ok(Status {
         mode: mode.to_string(),
         target: field(&parsed, "target").to_string(),
@@ -99,7 +109,9 @@ fn detect() -> Result<Status, Error> {
 impl Status {
     // Polls cannot prompt for sudo. Cache only the three panel fields.
     fn load_config(&mut self, poll: bool) -> Result<(), Error> {
-        if self.mode == "none" { return Ok(()); }
+        if self.mode == "none" {
+            return Ok(());
+        }
         let key = format!("config:{}", self.target);
         let text = if poll {
             stored(&key)
@@ -115,13 +127,16 @@ impl Status {
             "" => ALL,
             "localhost" => LOOPBACK,
             host => host,
-        }.to_string();
+        }
+        .to_string();
         self.insecure = field(&text, "insecure") == "true";
         Ok(())
     }
 
     fn serve(&self, poll: bool) -> Serve {
-        if !self.tailscale || self.mode == "none" { return Serve::Off; }
+        if !self.tailscale || self.mode == "none" {
+            return Serve::Off;
+        }
         let out = match exec(SERVE_STATUS, None, false) {
             Err(_) if !poll => exec(SERVE_STATUS, None, true),
             result => result,
@@ -162,16 +177,22 @@ fn refresh_result(t: &L10n, status: &Status, serve: &Serve) -> UiActionResult {
     serve_controls(t, &status.host, serve)
         .set("installed", status.mode != "none")
         .set("modeLabel", mode_label(t, &status.mode, &status.target))
-        .set("version", if status.version.is_empty() {
-            t.common().unknown().to_string()
-        } else {
-            status.version.clone()
-        })
-        .set("stateLabel", match (status.mode.as_str(), status.running) {
-            ("none", _) => t.not_installed().to_string(),
-            (_, true) => t.common().running().to_string(),
-            _ => t.common().stopped().to_string(),
-        })
+        .set(
+            "version",
+            if status.version.is_empty() {
+                t.common().unknown().to_string()
+            } else {
+                status.version.clone()
+            },
+        )
+        .set(
+            "stateLabel",
+            match (status.mode.as_str(), status.running) {
+                ("none", _) => t.not_installed().to_string(),
+                (_, true) => t.common().running().to_string(),
+                _ => t.common().stopped().to_string(),
+            },
+        )
         .set("port", status.port.to_string())
         .set("insecure", status.insecure)
         .set("tailscale", status.tailscale)
@@ -212,7 +233,11 @@ fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionRes
         None => format!("SBM_PW=\"$pw\" {RESET_CMD}"),
     };
     let script = format!("set -eu\npw=$(cat)\ncd {}\n{run}\n", shq(&status.dir));
-    exec(&script, Some(&format!("{password}\n")), needs_root(&status.target))?;
+    exec(
+        &script,
+        Some(&format!("{password}\n")),
+        needs_root(&status.target),
+    )?;
     Ok(UiActionResult::new()
         .set("draftPassword", "")
         .toast(UiTone::Success, t.done())
@@ -231,7 +256,13 @@ fn list_users() -> (String, Vec<String>) {
         .and_then(|line| line.strip_prefix("WHO\t"))
         .unwrap_or_default()
         .to_string();
-    (who, lines.filter(|name| valid_user(name)).map(str::to_string).collect())
+    (
+        who,
+        lines
+            .filter(|name| valid_user(name))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 fn user_rows(t: &L10n) -> Vec<Value> {
@@ -246,7 +277,12 @@ fn user_rows(t: &L10n) -> Vec<Value> {
         vec![row("", &format!("{} ({who})", t.current_account()))]
     };
     me.into_iter()
-        .chain(users.iter().filter(|name| **name != who).map(|name| row(name, name)))
+        .chain(
+            users
+                .iter()
+                .filter(|name| **name != who)
+                .map(|name| row(name, name)),
+        )
         .collect()
 }
 
@@ -258,7 +294,12 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
     if kind != "install" && (status.mode == "none" || target != status.target) {
         return Err(Error::FailedPrecondition(t.not_installed().into()));
     }
-    let plan_host = Host { init: &status.init, me: &status.me, dir: &status.dir, owner: &status.owner };
+    let plan_host = Host {
+        init: &status.init,
+        me: &status.me,
+        dir: &status.dir,
+        owner: &status.owner,
+    };
     let (mut script, as_root) = match kind {
         "restart" => restart_script(target),
         _ => install_script(kind, target, &plan_host),
@@ -269,14 +310,22 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
         // cannot aim it outside their home.
         let dir = shq(&status.dir);
         script.push_str(&match status.owner.as_str() {
-            owner if as_root && !owner.is_empty() && owner != status.me && valid_user(owner) =>
-                format!("runuser -u {} -- rm -rf -- {dir}\n", shq(owner)),
+            owner if as_root && !owner.is_empty() && owner != status.me && valid_user(owner) => {
+                format!("runuser -u {} -- rm -rf -- {dir}\n", shq(owner))
+            }
             _ => format!("rm -rf -- {dir}\n"),
         });
     }
-    let code = if as_root { job::run_root(&script) } else { job::run(&script) }?;
+    let code = if as_root {
+        job::run_root(&script)
+    } else {
+        job::run(&script)
+    }?;
     if code != 0 {
-        return Err(Error::Internal(format!("{} ({kind}): exit {code}", t.common().failed())));
+        return Err(Error::Internal(format!(
+            "{} ({kind}): exit {code}",
+            t.common().failed()
+        )));
     }
     match kind {
         "install" => {
@@ -323,7 +372,9 @@ fn edited(status: &mut Status, t: &L10n) -> Result<UiActionResult, Error> {
 fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
     let mut status = detect()?;
     if status.mode == "none" && !matches!(action, "sync" | "refresh") {
-        return Ok(refresh_result(t, &status, &Serve::Off).toast(UiTone::Warning, t.not_installed()));
+        return Ok(
+            refresh_result(t, &status, &Serve::Off).toast(UiTone::Warning, t.not_installed())
+        );
     }
     match action {
         "sync" | "refresh" => {
@@ -339,12 +390,19 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
                 None => result,
             })
         }
-        "start_uninstall" => Ok(start_job("uninstall", &status.target, Payload(args).bool("purge"), t)),
+        "start_uninstall" => Ok(start_job(
+            "uninstall",
+            &status.target,
+            Payload(args).bool("purge"),
+            t,
+        )),
         "upgrade" => Ok(start_job("upgrade", &status.target, false, t)),
         "reset_password" => reset_password(&status, args, t),
         "restart" => Ok(start_job("restart", &status.target, false, t)),
         "set_insecure" => {
-            let on = args["insecure"].as_bool().ok_or_else(|| Error::InvalidArgument("insecure".into()))?;
+            let on = args["insecure"]
+                .as_bool()
+                .ok_or_else(|| Error::InvalidArgument("insecure".into()))?;
             edit_config(&status, |text| set_insecure(text, on))?;
             edited(&mut status, t)
         }
@@ -358,7 +416,8 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
                 let serve = status.serve(false);
                 // An unreadable mapping is not evidence of one.
                 if matches!(serve, Serve::Monitor { .. } | Serve::Other) {
-                    return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.close_serve_first()));
+                    return Ok(refresh_result(t, &status, &serve)
+                        .toast(UiTone::Warning, t.close_serve_first()));
                 }
             }
             edit_config(&status, |text| set_host(text, host))?;
@@ -369,13 +428,21 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
             let port = status.port;
             let serve = status.serve(false);
             let script = match (action, &serve) {
-                ("serve_on", Serve::Off) if status.host == LOOPBACK && status.tailscale =>
-                    format!("tailscale serve --bg --https={port} http://{LOOPBACK}:{port}"),
-                ("serve_off", Serve::Monitor { .. }) => format!("tailscale serve --https={port} off"),
-                _ => return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.common().failed())),
+                ("serve_on", Serve::Off) if status.host == LOOPBACK && status.tailscale => {
+                    format!("tailscale serve --bg --https={port} http://{LOOPBACK}:{port}")
+                }
+                ("serve_off", Serve::Monitor { .. }) => {
+                    format!("tailscale serve --https={port} off")
+                }
+                _ => {
+                    return Ok(refresh_result(t, &status, &serve)
+                        .toast(UiTone::Warning, t.common().failed()));
+                }
             };
             exec(&script, None, true)?;
-            Ok(refresh_result(t, &status, &status.serve(false)).close_sheet().toast(UiTone::Success, t.done()))
+            Ok(refresh_result(t, &status, &status.serve(false))
+                .close_sheet()
+                .toast(UiTone::Success, t.done()))
         }
         _ => Ok(UiActionResult::new()),
     }

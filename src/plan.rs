@@ -34,7 +34,9 @@ pub(crate) fn valid_target(target: &str) -> bool {
 /// the plugin removes it itself when asked to purge.
 pub(crate) fn installer_run(kind: &str, run: &str) -> String {
     if kind == "uninstall" {
-        format!("if command -v setsid >/dev/null 2>&1; then setsid -w {run} </dev/null; else {run} </dev/null; fi")
+        format!(
+            "if command -v setsid >/dev/null 2>&1; then setsid -w {run} </dev/null; else {run} </dev/null; fi"
+        )
     } else {
         run.to_string()
     }
@@ -81,14 +83,18 @@ pub(crate) fn install_script(kind: &str, target: &str, host: &Host) -> (String, 
     } else {
         (false, String::new(), format!("{cmd} --user"))
     };
-    (format!("{head}{setup}{}\n", installer_run(kind, &run)), as_root)
+    (
+        format!("{head}{setup}{}\n", installer_run(kind, &run)),
+        as_root,
+    )
 }
 
 pub(crate) const RESTART_USER: &str = r#"set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 systemctl --user restart --no-block server_box_monitor.service
 "#;
-pub(crate) const RESTART_SYSTEM: &str = "set -eu\nsystemctl restart --no-block server_box_monitor.service\n";
+pub(crate) const RESTART_SYSTEM: &str =
+    "set -eu\nsystemctl restart --no-block server_box_monitor.service\n";
 pub(crate) const RESTART_OPENRC: &str = "set -eu\nrc-service server-box-monitor restart\n";
 
 /// `(script, runs as root)` for restarting the installed unit. The command
@@ -100,9 +106,12 @@ pub(crate) fn restart_script(target: &str) -> (String, bool) {
         "user" => (RESTART_USER.into(), false),
         user => {
             let q = shq(user.trim_start_matches("user:"));
-            (format!(
-                "uid=$(id -u {q})\nrunuser -u {q} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart --no-block server_box_monitor.service\n"
-            ), true)
+            (
+                format!(
+                    "uid=$(id -u {q})\nrunuser -u {q} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart --no-block server_box_monitor.service\n"
+                ),
+                true,
+            )
         }
     }
 }
@@ -112,13 +121,21 @@ mod tests {
     use super::*;
 
     fn host<'a>(init: &'a str, me: &'a str, dir: &'a str, owner: &'a str) -> Host<'a> {
-        Host { init, me, dir, owner }
+        Host {
+            init,
+            me,
+            dir,
+            owner,
+        }
     }
 
     #[test]
     fn uninstall_never_gets_a_terminal_to_wait_on() {
         let run = installer_run("uninstall", "sh \"$tmp\" uninstall --system");
-        assert!(run.contains("setsid -w") && run.contains("</dev/null"), "{run}");
+        assert!(
+            run.contains("setsid -w") && run.contains("</dev/null"),
+            "{run}"
+        );
         assert_eq!(installer_run("install", "sh x"), "sh x");
     }
 
@@ -128,28 +145,46 @@ mod tests {
         let alice_dir = "/home/alice/.local/share/server-box-monitor";
         let cases = [
             (
-                host("systemd", "bob", bob_dir, "bob"), "user",
-                false, "sh \"$tmp\" install --user", "runuser",
+                host("systemd", "bob", bob_dir, "bob"),
+                "user",
+                false,
+                "sh \"$tmp\" install --user",
+                "runuser",
             ),
             (
-                host("systemd", "bob", "/opt/server-box-monitor", "root"), "system",
-                true, "sh \"$tmp\" install --system", "runuser",
+                host("systemd", "bob", "/opt/server-box-monitor", "root"),
+                "system",
+                true,
+                "sh \"$tmp\" install --system",
+                "runuser",
             ),
             (
-                host("systemd", "bob", alice_dir, "alice"), "user:alice",
-                true, "runuser -u 'alice' -- env HOME=\"$home\" XDG_DATA_HOME= XDG_CONFIG_HOME=", "--system",
+                host("systemd", "bob", alice_dir, "alice"),
+                "user:alice",
+                true,
+                "runuser -u 'alice' -- env HOME=\"$home\" XDG_DATA_HOME= XDG_CONFIG_HOME=",
+                "--system",
             ),
             (
-                host("openrc", "bob", bob_dir, "bob"), "user",
-                true, "SUDO_USER='bob' sh \"$tmp\" install --user", "--system",
+                host("openrc", "bob", bob_dir, "bob"),
+                "user",
+                true,
+                "SUDO_USER='bob' sh \"$tmp\" install --user",
+                "--system",
             ),
             (
-                host("openrc", "bob", "/opt/server-box-monitor", "root"), "system",
-                true, "sh \"$tmp\" install --system", "SUDO_USER",
+                host("openrc", "bob", "/opt/server-box-monitor", "root"),
+                "system",
+                true,
+                "sh \"$tmp\" install --system",
+                "SUDO_USER",
             ),
             (
-                host("openrc", "bob", alice_dir, "alice"), "user:alice",
-                true, "SUDO_USER='alice' sh \"$tmp\" install --user", "--system",
+                host("openrc", "bob", alice_dir, "alice"),
+                "user:alice",
+                true,
+                "SUDO_USER='alice' sh \"$tmp\" install --user",
+                "--system",
             ),
         ];
         for (host, target, as_root, want, unwanted) in cases {
@@ -165,14 +200,24 @@ mod tests {
         for target in ["user", "system", "openrc", "user:alice"] {
             let (script, as_root) = restart_script(target);
             assert_eq!(as_root, target != "user", "{target}: {script}");
-            assert_eq!(script.contains("--no-block"), target != "openrc", "{target}: {script}");
+            assert_eq!(
+                script.contains("--no-block"),
+                target != "openrc",
+                "{target}: {script}"
+            );
         }
-        assert!(restart_script("user:alice").0.contains("runuser -u 'alice'"));
+        assert!(
+            restart_script("user:alice")
+                .0
+                .contains("runuser -u 'alice'")
+        );
     }
 
     #[test]
     fn targets_outside_the_known_forms_are_rejected() {
         assert!(valid_target("user") && valid_target("system") && valid_target("user:alice"));
-        assert!(!valid_target("user:") && !valid_target("user:bad/name") && !valid_target("@system"));
+        assert!(
+            !valid_target("user:") && !valid_target("user:bad/name") && !valid_target("@system")
+        );
     }
 }
