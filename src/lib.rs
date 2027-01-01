@@ -199,6 +199,8 @@ messages! {
     ),
     serve_on = ("Enable", "开启"),
     serve_off = ("Turn off", "关闭"),
+    serve_enabled = ("Enabled", "已开启"),
+    serve_disabled = ("Off", "未开启"),
     initial_password = ("Initial password", "初始密码"),
     copy = ("Copy", "复制"),
     copied = ("Copied", "已复制"),
@@ -289,6 +291,7 @@ fn build_spec(lang: Lang) -> UiSpec {
             UiNode::cond("tailscale")
                 .truthy(true)
                 .then(vec![
+                    UiNode::kv_bound(t.serve(), "serveLabel", false),
                     UiNode::button("serve", t.serve())
                         .icon("network")
                         .action(UiActionSpec::open_sheet("tailscale"))
@@ -326,6 +329,8 @@ fn build_spec(lang: Lang) -> UiSpec {
         .state("port", json!("3770"))
         .state("insecure", json!(false))
         .state("tailscale", json!(false))
+        .state("serve", json!(false))
+        .state("serveLabel", json!(t.serve_disabled()))
         .state("hasInitial", json!(false))
         .state("initialPassword", json!(""))
         .state("userRows", json!([]))
@@ -386,22 +391,30 @@ fn build_spec(lang: Lang) -> UiSpec {
                     8.0,
                     vec![
                         UiNode::text(t.serve_hint()).build(),
-                        UiNode::row(
-                            8.0,
-                            vec![
-                                UiNode::button("serve_on", t.serve_on())
-                                    .icon("shield")
-                                    .action(UiActionSpec::remote("serve_on"))
-                                    .build(),
+                        UiNode::kv_bound(t.serve(), "serveLabel", false),
+                        UiNode::cond("serve")
+                            .truthy(true)
+                            .then(vec![
                                 UiNode::button("serve_off", t.serve_off())
                                     .icon("stop")
                                     .action(UiActionSpec::remote("serve_off"))
                                     .build(),
-                            ],
-                        ),
-                        UiNode::button("copy_serve_url", t.copy_link())
-                            .icon("copy")
-                            .action(UiActionSpec::remote("copy_serve_url"))
+                            ])
+                            .otherwise(vec![
+                                UiNode::button("serve_on", t.serve_on())
+                                    .icon("shield")
+                                    .action(UiActionSpec::remote("serve_on"))
+                                    .build(),
+                            ])
+                            .build(),
+                        UiNode::cond("serve")
+                            .truthy(true)
+                            .then(vec![
+                                UiNode::button("copy_serve_url", t.copy_link())
+                                    .icon("copy")
+                                    .action(UiActionSpec::remote("copy_serve_url"))
+                                    .build(),
+                            ])
                             .build(),
                     ],
                 ),
@@ -495,6 +508,20 @@ fn is_allow_insecure(line: &str) -> bool {
     let line = line.trim_start().trim_start_matches('#').trim();
     line.strip_prefix("allow_insecure")
         .is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
+/// Whether `tailscale serve status --json` exposes HTTPS on [port].
+fn serves_port(json: &str, port: u16) -> bool {
+    let Ok(status) = serde_json::from_str::<Value>(json) else {
+        return false;
+    };
+    let port = port.to_string();
+    status["TCP"][port.as_str()]["HTTPS"]
+        .as_bool()
+        .unwrap_or(false)
+        || status["Web"]
+            .as_object()
+            .is_some_and(|web| web.keys().any(|host| host.ends_with(&format!(":{port}"))))
 }
 
 // ---------------------------------------------------------------------------
@@ -638,8 +665,17 @@ mod wasm {
         refresh(t)
     }
 
+    fn served(port: u16) -> bool {
+        let Ok(out) = shell::exec("tailscale serve status --json", None) else {
+            return false;
+        };
+        out.status == 0
+            && serves_port(&String::from_utf8_lossy(&out.stdout), port)
+    }
+
     fn refresh(t: &T) -> Result<UiActionResult, Error> {
         let status = detect();
+        let serve = status.tailscale && served(status.port);
         let password = stored("initial");
         Ok(UiActionResult::new()
             .set("installed", status.mode != "none")
@@ -648,6 +684,11 @@ mod wasm {
             .set("port", status.port.to_string())
             .set("insecure", status.insecure)
             .set("tailscale", status.tailscale)
+            .set("serve", serve)
+            .set(
+                "serveLabel",
+                if serve { t.serve_enabled() } else { t.serve_disabled() },
+            )
             .set("hasInitial", !password.is_empty())
             .set("initialPassword", password))
     }
@@ -943,8 +984,14 @@ mod wasm {
                 let Some(status) = installed_status() else {
                     return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
                 };
-                set_serve(status.port, action_id == "serve_on")?;
+                let on = action_id == "serve_on";
+                set_serve(status.port, on)?;
                 Ok(UiActionResult::new()
+                    .set("serve", on)
+                    .set(
+                        "serveLabel",
+                        if on { t.serve_enabled() } else { t.serve_disabled() },
+                    )
                     .close_sheet()
                     .toast(UiTone::Success, t.done()))
             }
@@ -1064,5 +1111,15 @@ mod tests {
         let t = T(Lang::En);
         assert!(matches!(build_card(&t, "none", false, 3770), UiNode::Card { .. }));
         assert!(matches!(build_card(&t, "user", true, 3770), UiNode::Card { .. }));
+    }
+
+    #[test]
+    fn detects_tailscale_serve_for_the_port() {
+        let json = r#"{"TCP":{"3770":{"HTTPS":true}},"Web":{"box.tailnet.ts.net:3770":{"Handlers":{}}}}"#;
+        assert!(serves_port(json, 3770));
+        assert!(!serves_port(json, 443));
+        assert!(!serves_port("{}", 3770));
+        assert!(!serves_port("not json", 3770));
+        assert!(serves_port(r#"{"Web":{"box.ts.net:443":{}}}"#, 443));
     }
 }
