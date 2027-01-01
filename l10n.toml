@@ -117,8 +117,8 @@ uk = "Встановити як системну службу"
 
 [mode]
 en = "Mode"
-zh = "形式"
-zh-TW = "形式"
+zh = "模式"
+zh-TW = "模式"
 az = "Rejim"
 de = "Modus"
 es = "Modo"

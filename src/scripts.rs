@@ -1,13 +1,8 @@
-/// Reads the target's unit only where the unit can be trusted: the login
-/// account's own, or the root-owned one. Another account's unit is writable by
-/// that account, so its `WorkingDirectory` never becomes a path a root command
-/// uses — `user:<name>` paths are derived from /etc/passwd instead — and KNOWN
-/// (the host recorded an install there) keeps an unreadable 700 home from
-/// reading as "not installed".
+/// `user:<name>` paths come from /etc/passwd, never from that account's own
+/// writable unit; KNOWN (the host recorded an install there) keeps a 700 home
+/// from reading as "not installed".
 ///
-/// shortcut: another account's `XDG_DATA_HOME` location is gone with the unit,
-/// so its config.toml is only found at the default path; upgrade/uninstall
-/// still land correctly because the installer reads that account's own unit.
+/// shortcut: that account's XDG_DATA_HOME is not honoured.
 pub(crate) const DETECT: &str = r#"set -u
 me=$(id -un)
 init=none
@@ -19,7 +14,7 @@ resolve() {
   case "$1" in
     system)
       owner=root; dir=/opt/server-box-monitor
-      # The one system install, in whichever form this machine keeps services.
+      # system means whichever form this machine runs services with.
       if [ "$init" = openrc ]; then target_out=openrc; mode=openrc; unit=/etc/init.d/server-box-monitor
       else target_out=system; mode=system; unit=/etc/systemd/system/server_box_monitor.service
       fi ;;
@@ -36,8 +31,8 @@ resolve() {
        unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/server_box_monitor.service" ;;
   esac
 }
-# Only an empty record falls back to whatever else is on the machine: guessing
-# past a recorded target shows one account's service as another's.
+# A recorded target is the only one probed: guessing past it shows one
+# account's service as another's.
 if [ -n "${TARGET:-}" ]; then set -- "$TARGET"; else set -- user system openrc; fi
 for t in "$@"; do resolve "$t"; [ -f "$unit" ] && break; done
 if [ -f "$unit" ]; then
@@ -101,7 +96,7 @@ awk -F: '$3>=1000 && $3<65534 && $6!="" {print $1}' /etc/passwd
 /// First stdin line is the absolute config path, the rest is the new content.
 pub(crate) const WRITE_CONFIG: &str = r#"set -eu
 IFS= read -r path
-# A symlinked config belongs to whatever manages it; replace its target, not
+# A symlinked config belongs to whatever manages it: replace its target, not
 # the link.
 if [ -L "$path" ]; then path=$(readlink -f "$path"); [ -n "$path" ] || exit 1; fi
 own=; mode=600
@@ -120,8 +115,7 @@ printf 'OK\n'
 "#;
 
 /// First stdin line is the app directory; prints the initial admin credentials
-/// and deletes the file, so nothing is left on disk after the one read. The
-/// file only goes once something that looks like a password came out of it.
+/// and deletes the file, but only once a password line came out of it.
 pub(crate) const TAKE_CREDENTIALS: &str = r#"set -u
 IFS= read -r dir
 f="$dir/initial-admin-credentials.txt"

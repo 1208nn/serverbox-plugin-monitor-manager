@@ -74,8 +74,6 @@ fn exec(script: &str, stdin: Option<&str>, as_root: bool) -> Result<Output, Erro
 
 fn detect() -> Result<Status, Error> {
     let target = stored("target");
-    // An install the host recorded: another account's 700 home then cannot
-    // read as "not installed".
     let known = if target.is_empty() { "" } else { "KNOWN=1\n" };
     let script = format!("TARGET={}\n{known}{DETECT}", shq(&target));
     let out = exec(&script, None, false)?;
@@ -169,13 +167,19 @@ fn refresh_result(t: &L10n, status: &Status, serve: &Serve) -> UiActionResult {
         } else {
             status.version.clone()
         })
-        .set("stateLabel", if status.running { t.common().running() } else { t.common().stopped() })
+        .set("stateLabel", match (status.mode.as_str(), status.running) {
+            ("none", _) => t.not_installed().to_string(),
+            (_, true) => t.common().running().to_string(),
+            _ => t.common().stopped().to_string(),
+        })
         .set("port", status.port.to_string())
         .set("insecure", status.insecure)
         .set("tailscale", status.tailscale)
 }
 
 fn take_initial(status: &Status) -> Option<String> {
+    // One attempt per install: a poll may ask for sudo once, not every 5 s.
+    let _ = put("pending", "");
     let stdin = format!("{}\n", status.dir);
     exec(TAKE_CREDENTIALS, Some(&stdin), needs_root(&status.target))
         .ok()
@@ -215,8 +219,7 @@ fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionRes
         .close_sheet())
 }
 
-/// `(current user, [other accounts])`: the accounts the installer takes, minus
-/// root, which only ever gets the system service.
+/// `(current user, [other accounts])`: the installer's accounts, minus root.
 fn list_users() -> (String, Vec<String>) {
     let Ok(out) = shell::exec(USERS, None) else {
         return (String::new(), Vec::new());
@@ -235,8 +238,7 @@ fn user_rows(t: &L10n) -> Vec<Value> {
     let (who, users) = list_users();
     let row = |name: &str, title: &str| json!({ "id": name, "name": name, "title": title });
     let me = if who == "root" {
-        // The installer refuses a user service for root, and the system row
-        // below already is that install.
+        // Root's own account would install the system service it already offers.
         Vec::new()
     } else if who.is_empty() {
         vec![row("", t.current_account())]
@@ -260,8 +262,8 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
     let (mut script, as_root) = install_script(kind, target, &plan_host);
     if kind == "uninstall" && purge {
         // After the installer: it keeps the data directory when it has no
-        // terminal to ask on, so the removal belongs here. Removed as the
-        // owner, so a symlinked parent cannot aim it outside their home.
+        // terminal to ask on. Removed as the owner, so a symlinked parent
+        // cannot aim it outside their home.
         let dir = shq(&status.dir);
         script.push_str(&match status.owner.as_str() {
             owner if as_root && !owner.is_empty() && owner != status.me && valid_user(owner) =>
@@ -276,6 +278,7 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
     match kind {
         "install" => {
             put("target", target)?;
+            put("pending", "1")?;
             let mut installed = detect()?;
             // Warming the cache; the install already succeeded.
             if installed.mode != "none" {
@@ -284,6 +287,7 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
         }
         "uninstall" => {
             put("target", "")?;
+            put("pending", "")?;
             let _ = kv::bucket("state").delete(&format!("config:{target}"));
         }
         _ => {}
@@ -336,11 +340,10 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
             let poll = action == "refresh";
             status.load_config(poll)?;
             let result = refresh_result(t, &status, &status.serve(poll));
-            // A poll must never prompt for sudo; the file only goes once a
-            // password came out of it, so reading it twice is harmless.
-            if poll { return Ok(result); }
+            // One read per install; after that a poll cannot repeat a sudo prompt.
+            if poll && stored("pending") != "1" { return Ok(result); }
             return Ok(match take_initial(&status) {
-                Some(password) => result.set("hasInitial", true).set("initialPassword", password),
+                Some(password) => result.set("initialPassword", password),
                 None => result,
             });
         }
@@ -363,8 +366,7 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
             if host == ALL {
                 status.load_config(false)?;
                 let serve = status.serve(false);
-                // A mapping we could not read is not evidence of one: blocking
-                // on it leaves the address unchangeable while tailscale hiccups.
+                // An unreadable mapping is not evidence of one.
                 if matches!(serve, Serve::Monitor { .. } | Serve::Other) {
                     return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.close_serve_first()));
                 }
@@ -399,8 +401,7 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
             .open_sheet("install_mode")),
         "install_for_user" => {
             let target = match Payload(&args).opt_str("user") {
-                // Reserved, so an account actually named "system" keeps its own
-                // row instead of becoming the system service.
+                // Reserved: an account named "system" keeps its own row.
                 Some("@system") => "system".to_string(),
                 Some(user) if valid_user(user) => format!("user:{user}"),
                 _ => "user".to_string(),
@@ -414,9 +415,6 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
                 .set("draftPassword", pw)
                 .toast(UiTone::Info, t.generate()))
         }
-        "dismiss_initial" => Ok(UiActionResult::new()
-            .set("hasInitial", false)
-            .set("initialPassword", "")),
         _ => manage(action_id, &args, &t),
     }
 }

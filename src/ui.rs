@@ -43,16 +43,18 @@ pub(crate) fn serve_controls(t: &L10n, host: &str, serve: &Serve) -> UiActionRes
 pub(crate) fn build_spec(lang: Lang) -> UiSpec {
     let t = L10n(lang);
     let info = UiNode::column(6.0, vec![
-        UiNode::kv_bound(t.mode(), "modeLabel", true),
-        UiNode::kv_bound(t.version(), "version", true),
-        UiNode::kv_bound(t.common().state(), "stateLabel", false),
-        UiNode::kv_bound(t.port(), "port", true),
+        UiNode::kv_bound(t.common().state(), "stateLabel", true),
+        when("installed", vec![
+            UiNode::kv_bound(t.mode(), "modeLabel", true),
+            UiNode::kv_bound(t.version(), "version", true),
+            UiNode::kv_bound(t.port(), "port", true),
+        ]),
     ]);
-    let initial = when("hasInitial", vec![UiNode::card(Some(t.initial_password()), vec![
+    let initial = when("initialPassword", vec![UiNode::card(Some(t.initial_password()), vec![
         UiNode::text("").text_key("initialPassword").monospace(true).build(),
         UiNode::row(8.0, vec![
             btn("copy_initial", t.copy(), "copy", UiActionSpec::copy("{{initialPassword}}")),
-            rbtn("dismiss_initial", t.dismiss(), "close"),
+            btn("dismiss_initial", t.dismiss(), "close", UiActionSpec::set("initialPassword", "")),
         ]),
     ])]);
     let serve_toggle = UiNode::cond("serve").truthy(true)
@@ -91,7 +93,7 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         .state("installed", json!(false))
         .state("modeLabel", json!(t.not_installed()))
         .state("version", json!(t.common().unknown()))
-        .state("stateLabel", json!(t.common().stopped()))
+        .state("stateLabel", json!(t.not_installed()))
         .state("port", json!("3770"))
         .state("host", json!(ALL))
         .state("insecure", json!(false))
@@ -100,7 +102,6 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         .state("serveBlocked", json!(true))
         .state("serveUrl", json!(""))
         .state("serveLabel", json!(t.serve_disabled()))
-        .state("hasInitial", json!(false))
         .state("initialPassword", json!(""))
         .state("systemRows", json!([{ "id": "@system", "name": "@system", "title": t.install_system() }]))
         .state("userRows", json!([]))

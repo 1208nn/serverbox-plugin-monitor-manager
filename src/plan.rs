@@ -1,5 +1,5 @@
-//! Which installer invocation a target gets. Kept out of `host.rs` (which needs
-//! the host bindings and is wasm-only) so it can be tested on the build machine.
+//! Which installer invocation a target gets. Free of host bindings (and so of
+//! the wasm-only gate), it is testable on the build machine.
 
 use sbm_plugin_sdk::shell::quote_unix as shq;
 
@@ -103,7 +103,6 @@ mod tests {
     fn targets_map_to_the_right_installer_form() {
         let bob_dir = "/home/bob/.local/share/server-box-monitor";
         let alice_dir = "/home/alice/.local/share/server-box-monitor";
-        // (host, target) -> (as root, must contain, must not contain)
         let cases = [
             (
                 host("systemd", "bob", bob_dir, "bob"), "user",
