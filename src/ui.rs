@@ -326,10 +326,8 @@ mod tests {
     #[test]
     fn card_reports_state_and_address() {
         let t = L10n(Lang::En);
-        assert_eq!(
-            build_card(&t, "none", false, LOOPBACK, 3770),
-            UiNode::hidden()
-        );
+        let none = build_card(&t, "none", false, LOOPBACK, 3770);
+        assert_eq!(none, UiNode::hidden());
         let json = serde_json::to_string(&build_card(&t, "user", true, LOOPBACK, 3770)).unwrap();
         assert!(json.contains(&format!("{} · 127.0.0.1:3770", t.common().running())));
     }

@@ -132,13 +132,12 @@ impl Status {
         self.port = field(&text, "port").parse().unwrap_or(3770);
         // .env's SBM_HOST outranks config.toml for the address the monitor
         // binds, so that is the one the panel shows and edits.
-        let env_host = field(&text, "env_host");
-        self.env_host = !env_host.is_empty();
-        self.host = match if self.env_host {
-            env_host
-        } else {
-            field(&text, "host")
-        } {
+        let mut host = field(&text, "env_host");
+        self.env_host = !host.is_empty();
+        if !self.env_host {
+            host = field(&text, "host");
+        }
+        self.host = match host {
             "" => ALL,
             "localhost" => LOOPBACK,
             host => host,
@@ -512,17 +511,16 @@ impl bindings::exports::sbm::app::ui::Guest for Plugin {
     }
 
     fn card() -> Result<String, Error> {
-        let t = t();
         let mut status = detect()?;
         status.load_config(true)?;
-        serde_json::to_string(&build_card(
-            &t,
+        let card = build_card(
+            &t(),
             &status.mode,
             status.running,
             &status.host,
             status.port,
-        ))
-        .map_err(|e| Error::Internal(e.to_string()))
+        );
+        serde_json::to_string(&card).map_err(|e| Error::Internal(e.to_string()))
     }
 }
 
