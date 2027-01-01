@@ -1,9 +1,10 @@
+use crate::l10n::L10n;
 use crate::{config::*, scripts::*, ui::*};
 use bindings::sbm::app::{
-    host, job, root, shell, store,
+    host, job, root, shell,
     types::{Error, Output},
 };
-use sbm_plugin_sdk::{UiActionResult, UiTone, i18n::Lang};
+use sbm_plugin_sdk::{Payload, UiActionResult, UiTone, i18n::Lang, shell::quote_unix as shq};
 use serde_json::{Value, json};
 
 mod bindings {
@@ -13,6 +14,8 @@ mod bindings {
         generate_all,
     });
 }
+
+sbm_plugin_sdk::define_store!(mod kv, super::bindings::sbm::app::store, super::bindings::sbm::app::types::Error);
 
 struct Status {
     mode: String,
@@ -27,12 +30,8 @@ struct Status {
     me: String,
 }
 
-fn t() -> T {
-    T(Lang::from_tag(&host::locale()))
-}
-
-fn shq(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+fn t() -> L10n {
+    L10n(Lang::from_tag(&host::locale()))
 }
 
 fn valid_user(name: &str) -> bool {
@@ -45,15 +44,11 @@ fn valid_user(name: &str) -> bool {
 }
 
 fn stored(key: &str) -> String {
-    store::get("state", key)
-        .ok()
-        .flatten()
-        .and_then(|v| String::from_utf8(v).ok())
-        .unwrap_or_default()
+    kv::bucket("state").get_string(key).ok().flatten().unwrap_or_default()
 }
 
 fn put(key: &str, value: &str) {
-    let _ = store::set("state", key, value.as_bytes(), None);
+    let _ = kv::bucket("state").set_string(key, value);
 }
 
 fn field<'a>(text: &'a str, key: &str) -> &'a str {
@@ -146,30 +141,42 @@ fn served(port: u16) -> bool {
     })
 }
 
-fn refresh_result(t: &T, status: &Status) -> UiActionResult {
+fn mode_label(t: &L10n, mode: &str, target: &str) -> String {
+    match mode {
+        "system" => t.mode_system().into(),
+        "openrc" => t.mode_openrc().into(),
+        "user" => match target.strip_prefix("user:") {
+            Some(name) if !name.is_empty() => format!("{} ({name})", t.mode_user()),
+            _ => t.mode_user().into(),
+        },
+        other => other.into(),
+    }
+}
+
+fn refresh_result(t: &L10n, status: &Status) -> UiActionResult {
     let serve = status.tailscale && stored("serve") == "1";
     let password = stored("initial");
     UiActionResult::new()
         .set("installed", status.mode != "none")
-        .set("modeLabel", t.mode_label(&status.mode, &status.target))
-        .set("stateLabel", if status.running { t.running() } else { t.stopped() })
+        .set("modeLabel", mode_label(t, &status.mode, &status.target))
+        .set("stateLabel", if status.running { t.common().running() } else { t.common().stopped() })
         .set("port", status.port.to_string())
         .set("insecure", status.insecure)
         .set("tailscale", status.tailscale)
         .set("serve", serve)
         .set(
             "serveLabel",
-            if serve { t.serve_enabled() } else { t.serve_disabled() },
+            if serve { t.common().enabled() } else { t.serve_disabled() },
         )
         .set("hasInitial", !password.is_empty())
         .set("initialPassword", password)
 }
 
-fn sync(t: &T) -> Result<UiActionResult, Error> {
+fn sync(t: &L10n) -> Result<UiActionResult, Error> {
     Ok(refresh_result(t, &cache_config()))
 }
 
-fn refresh(t: &T) -> Result<UiActionResult, Error> {
+fn refresh(t: &L10n) -> Result<UiActionResult, Error> {
     Ok(refresh_result(t, &detect()))
 }
 
@@ -216,7 +223,7 @@ fn serve_url(port: u16) -> Result<Option<String>, Error> {
     Ok((!name.is_empty()).then(|| format!("https://{name}:{port}/")))
 }
 
-fn toggle_insecure(t: &T) -> Result<UiActionResult, Error> {
+fn toggle_insecure(t: &L10n) -> Result<UiActionResult, Error> {
     let Some(status) = installed_status() else {
         return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
     };
@@ -234,11 +241,11 @@ fn toggle_insecure(t: &T) -> Result<UiActionResult, Error> {
         .toast(UiTone::Success, t.done()))
 }
 
-fn reset_password(args: &Value, t: &T) -> Result<UiActionResult, Error> {
+fn reset_password(args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
     let Some(status) = installed_status() else {
         return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
     };
-    let password = args["draftPassword"].as_str().unwrap_or_default();
+    let password = Payload(args).str("draftPassword");
     if password.is_empty() {
         return Ok(UiActionResult::new().toast(UiTone::Danger, t.empty_password()));
     }
@@ -287,7 +294,7 @@ fn list_users() -> (String, Vec<String>) {
     (who, lines.filter(|name| valid_user(name)).map(str::to_string).collect())
 }
 
-fn user_rows(t: &T) -> Vec<Value> {
+fn user_rows(t: &L10n) -> Vec<Value> {
     let (who, users) = list_users();
     let me = if who.is_empty() {
         t.current_account().to_string()
@@ -364,7 +371,7 @@ fn capture_initial(target: &str) {
     }
 }
 
-fn run_job(kind: &str, target: &str, purge: bool, t: &T) -> Result<String, Error> {
+fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Error> {
     let (script, as_root) = install_script(kind, target, &detect());
     // Detection keys on the unit, which the uninstaller deletes.
     let purge_dir = if kind == "uninstall" && purge { app_dir() } else { None };
@@ -374,7 +381,7 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &T) -> Result<String, Error
         job::run(&script)
     }?;
     if code != 0 {
-        return Err(Error::Internal(format!("{} ({kind}): exit {code}", t.failed())));
+        return Err(Error::Internal(format!("{} ({kind}): exit {code}", t.common().failed())));
     }
     match kind {
         "install" => {
@@ -400,9 +407,9 @@ fn app_dir() -> Option<String> {
     installed_status().map(|status| status.dir)
 }
 
-fn start_job(target: &str, kind: &str, purge: bool, t: &T) -> UiActionResult {
+fn start_job(target: &str, kind: &str, purge: bool, t: &L10n) -> UiActionResult {
     let title = match kind {
-        "install" => t.install(),
+        "install" => t.common().install(),
         "upgrade" => t.upgrade(),
         _ => t.uninstall(),
     };
@@ -425,7 +432,7 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
             .set("userRows", json!(user_rows(&t)))
             .open_sheet("install_mode")),
         "install_for_user" => {
-            let target = match args["user"].as_str() {
+            let target = match Payload(&args).opt_str("user") {
                 Some(user) if valid_user(user) => format!("user:{user}"),
                 _ => "user".to_string(),
             };
@@ -434,7 +441,7 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
         "install_system" => Ok(start_job("system", "install", false, &t)),
         "start_uninstall" => {
             let status = detect();
-            let purge = args["purge"].as_bool().unwrap_or(false);
+            let purge = Payload(&args).bool("purge");
             Ok(start_job(&status.target, "uninstall", purge, &t))
         }
         "upgrade" => Ok(start_job(&detect().target, "upgrade", false, &t)),
@@ -449,7 +456,7 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
             }
             Ok(match serve_url(status.port)? {
                 Some(url) => UiActionResult::new().copy(url).toast(UiTone::Info, t.copied()),
-                None => UiActionResult::new().toast(UiTone::Danger, t.failed()),
+                None => UiActionResult::new().toast(UiTone::Danger, t.common().failed()),
             })
         }
         "toggle_insecure" => toggle_insecure(&t),
@@ -465,7 +472,7 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
                 .set("serve", on)
                 .set(
                     "serveLabel",
-                    if on { t.serve_enabled() } else { t.serve_disabled() },
+                    if on { t.common().enabled() } else { t.serve_disabled() },
                 )
                 .close_sheet()
                 .toast(UiTone::Success, t.done()))
@@ -479,7 +486,7 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
         }
         "reset_password" => reset_password(&args, &t),
         "dismiss_initial" => {
-            let _ = store::delete("state", "initial");
+            let _ = kv::bucket("state").delete("initial");
             Ok(UiActionResult::new()
                 .set("hasInitial", false)
                 .set("initialPassword", ""))

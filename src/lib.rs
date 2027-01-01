@@ -6,6 +6,9 @@
 //! (`/opt`, root). Long operations run as `sbm:app/jobs` so their output
 //! streams; anything outside the login account goes through `sbm:app/root`.
 
+mod l10n {
+    sbm_plugin_sdk::define_l10n!("l10n.toml");
+}
 mod config;
 #[cfg(target_arch = "wasm32")]
 mod host;
