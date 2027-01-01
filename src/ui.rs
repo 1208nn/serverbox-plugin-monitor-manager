@@ -1,6 +1,6 @@
 use crate::{config::{ALL, LOOPBACK}, l10n::L10n, serve::Serve};
 use sbm_plugin_sdk::{
-    UiActionResult, UiActionSpec, UiHeaderAction, UiNode, UiOption, UiSheetSpec, UiSpec,
+    UiActionResult, UiActionSpec, UiHeaderAction, UiNode, UiOption, UiSheetSpec, UiSpec, UiTone,
     i18n::Lang,
 };
 use serde_json::json;
@@ -13,10 +13,6 @@ fn rbtn(id: &str, label: &str, icon: &str) -> UiNode {
 }
 fn sbtn(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
     btn(id, label, icon, UiActionSpec::open_sheet(sheet))
-}
-fn entry(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
-    UiNode::list_tile(label).leading_icon(icon).action_id(id)
-        .action(UiActionSpec::open_sheet(sheet)).build()
 }
 fn when(key: &str, children: Vec<UiNode>) -> UiNode {
     UiNode::cond(key).truthy(true).then(children).build()
@@ -35,6 +31,7 @@ pub(crate) fn serve_controls(t: &L10n, host: &str, serve: &Serve) -> UiActionRes
     UiActionResult::new()
         .set("host", host)
         .set("serve", !url.is_empty())
+        .set("serveWarn", matches!(serve, Serve::Unknown | Serve::Other))
         .set("serveUrl", url)
         .set("serveLabel", label)
         .set("serveBlocked", host != LOOPBACK || *serve != Serve::Off)
@@ -64,6 +61,18 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
                 .disabled_key("serveBlocked")
                 .action(UiActionSpec::remote("serve_on")).build(),
         ]).build();
+    let serve_entry = |tone: UiTone| {
+        UiNode::banner(t.serve()).icon("network").title_key("serveLabel").tone(tone)
+            .action(UiActionSpec::open_sheet("tailscale")).build()
+    };
+    let serve_banner = UiNode::cond("serve").truthy(true)
+        .then(vec![serve_entry(UiTone::Success)])
+        .otherwise(vec![
+            UiNode::cond("serveWarn").truthy(true)
+                .then(vec![serve_entry(UiTone::Warning)])
+                .otherwise(vec![serve_entry(UiTone::Neutral)])
+                .build(),
+        ]).build();
     let actions = UiNode::cond("installed").truthy(true).then(vec![
         UiNode::row(8.0, vec![
             rbtn("restart", t.restart(), "power"),
@@ -83,7 +92,7 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         .bind("host")
         .action(UiActionSpec::remote("set_host").with_send_keys(["host"]))
         .build(),
-        when("tailscale", vec![entry("serve", t.serve(), "network", "tailscale")]),
+        when("tailscale", vec![serve_banner]),
     ]).otherwise(vec![
         UiNode::button("install", t.common().install()).primary(true).icon("add")
             .action(UiActionSpec::remote("install_picker")).build(),
@@ -99,6 +108,7 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         .state("insecure", json!(false))
         .state("tailscale", json!(false))
         .state("serve", json!(false))
+        .state("serveWarn", json!(false))
         .state("serveBlocked", json!(true))
         .state("serveUrl", json!(""))
         .state("serveLabel", json!(t.serve_disabled()))
@@ -122,7 +132,6 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
             rbtn("generate_password", t.generate(), "refresh"),
         ]).submit(t.common().save(), UiActionSpec::remote("reset_password").with_send_keys(["draftPassword"])))
         .sheet("tailscale", sheet(t.serve(), 8.0, vec![
-            UiNode::kv_bound(t.common().state(), "serveLabel", false),
             UiNode::row(8.0, vec![
                 serve_toggle,
                 when("serve", vec![btn("copy_serve_url", t.copy_link(), "copy", UiActionSpec::copy("{{serveUrl}}"))]),
