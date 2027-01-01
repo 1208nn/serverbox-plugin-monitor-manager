@@ -208,13 +208,18 @@ fn take_initial(status: &Status) -> Option<String> {
 }
 
 fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
-    let password = Payload(args).str("draftPassword");
-    if password.is_empty() {
-        return Ok(UiActionResult::new().toast(UiTone::Danger, t.empty_password()));
-    }
-    if password.len() < 8 {
+    let draft = Payload(args).str("draftPassword");
+    if !draft.is_empty() && draft.len() < 8 {
         return Ok(UiActionResult::new().toast(UiTone::Danger, t.password_too_short()));
     }
+    // A blank field asks for one; the panel shows it back so it can be copied.
+    let generated = draft.is_empty();
+    let password = if generated {
+        let out = exec(RANDOM_PASSWORD, None, false)?;
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    } else {
+        draft.to_string()
+    };
     let run_user = status
         .target
         .strip_prefix("user:")
@@ -238,10 +243,13 @@ fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionRes
         Some(&format!("{password}\n")),
         needs_root(&status.target),
     )?;
-    Ok(UiActionResult::new()
-        .set("draftPassword", "")
-        .toast(UiTone::Success, t.done())
-        .close_sheet())
+    let result = UiActionResult::new().set("draftPassword", "");
+    let result = if generated {
+        result.set("initialPassword", password)
+    } else {
+        result
+    };
+    Ok(result.toast(UiTone::Success, t.done()).close_sheet())
 }
 
 /// `(current user, [other accounts])`: the installer's accounts, minus root.
@@ -463,13 +471,6 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
                 _ => "user".to_string(),
             };
             Ok(start_job("install", &target, false, &t))
-        }
-        "generate_password" => {
-            let out = exec(RANDOM_PASSWORD, None, false)?;
-            let pw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            Ok(UiActionResult::new()
-                .set("draftPassword", pw)
-                .toast(UiTone::Info, t.generate()))
         }
         _ => manage(action_id, &args, &t),
     }

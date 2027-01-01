@@ -63,7 +63,7 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
     let initial = when(
         "initialPassword",
         vec![UiNode::card(
-            Some(t.initial_password()),
+            Some(t.new_password()),
             vec![
                 UiNode::text("")
                     .text_key("initialPassword")
@@ -205,11 +205,10 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
                 vec![
                     UiNode::text(t.password_hint()).build(),
                     UiNode::input("draft_password")
-                        .label(t.password())
+                        .label(t.new_password())
                         .bind("draftPassword")
                         .obscure(true)
                         .build(),
-                    rbtn("generate_password", t.generate(), "refresh"),
                 ],
             )
             .submit(
