@@ -14,6 +14,7 @@ mod l10n {
 mod config;
 #[cfg(target_arch = "wasm32")]
 mod host;
+mod plan;
 #[cfg(target_arch = "wasm32")]
 mod scripts;
 mod serve;

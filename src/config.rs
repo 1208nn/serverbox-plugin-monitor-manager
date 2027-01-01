@@ -17,9 +17,10 @@ fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
     let mut found = false;
     for line in text.split_inclusive('\n') {
         let code = line.split('#').next().unwrap().trim_end();
-        if code.trim_start().starts_with('[') {
+        let head = code.trim_start().strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
+        if let Some(name) = head {
             if found { break; }
-            found = code.trim_start() == header;
+            found = name.trim() == section;
         } else if found && let Some((name, old)) = code.split_once('=') && name.trim() == key {
             let end = offset + code.len();
             let mut out = text.to_owned();
@@ -78,6 +79,13 @@ mod tests {
         assert!(out.contains("[server]\nhost = \"127.0.0.1\"\nport = 3770"), "{out}");
         assert!(set_host("[server]\nport = 3770\n", "127.0.0.1").contains("port = 3770\nhost = \"127.0.0.1\""));
         assert!(set_host("port = 3770\n", "127.0.0.1").contains("[server]\nhost = \"127.0.0.1\""));
+    }
+
+    #[test]
+    fn finds_a_section_whatever_its_spacing() {
+        let text = "[ server ]\nport = 3770\n";
+        let out = set_host(text, LOOPBACK);
+        assert_eq!(out, "[ server ]\nport = 3770\nhost = \"127.0.0.1\"\n");
     }
 
     #[test]

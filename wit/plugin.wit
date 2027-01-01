@@ -3,7 +3,7 @@ package shy:monitor-manager@0.1.0;
 interface jobs {
   use sbm:app/types@0.1.0.{error};
 
-  /// `mode` is `user` or `system`.
+  /// `mode` is `user`, `user:<name>`, `system` or `openrc`.
   install: func(mode: string) -> result<string, error>;
   uninstall: func(mode: string, purge: bool) -> result<string, error>;
   upgrade: func(mode: string) -> result<string, error>;

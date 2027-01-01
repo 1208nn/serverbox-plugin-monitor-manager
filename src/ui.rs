@@ -102,7 +102,7 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         .state("serveLabel", json!(t.serve_disabled()))
         .state("hasInitial", json!(false))
         .state("initialPassword", json!(""))
-        .state("systemRows", json!([{ "id": "system", "name": "system", "title": t.install_system() }]))
+        .state("systemRows", json!([{ "id": "@system", "name": "@system", "title": t.install_system() }]))
         .state("userRows", json!([]))
         .state("draftPassword", json!(""))
         .state("purge", json!(false))

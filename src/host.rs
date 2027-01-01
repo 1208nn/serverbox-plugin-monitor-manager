@@ -1,5 +1,5 @@
 use crate::l10n::L10n;
-use crate::{config::*, scripts::*, serve::Serve, ui::*};
+use crate::{config::*, plan::*, scripts::*, serve::Serve, ui::*};
 use bindings::sbm::app::{
     host, job, root, shell,
     types::{Error, Output},
@@ -30,28 +30,20 @@ struct Status {
     tailscale: bool,
     init: String,
     me: String,
-    initial: bool,
 }
 
 fn t() -> L10n {
     L10n(Lang::from_tag(&host::locale()))
 }
 
-fn valid_user(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 32
-        && !name.starts_with('-')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-}
-
 fn stored(key: &str) -> String {
     kv::bucket("state").get_string(key).ok().flatten().unwrap_or_default()
 }
 
-fn put(key: &str, value: &str) {
-    let _ = kv::bucket("state").set_string(key, value);
+fn put(key: &str, value: &str) -> Result<(), Error> {
+    kv::bucket("state")
+        .set_string(key, value)
+        .map_err(|e| Error::Internal(format!("{e:?}")))
 }
 
 fn field<'a>(text: &'a str, key: &str) -> &'a str {
@@ -81,9 +73,11 @@ fn exec(script: &str, stdin: Option<&str>, as_root: bool) -> Result<Output, Erro
 }
 
 fn detect() -> Result<Status, Error> {
-    // Leftover from versions that cached the installer password.
-    let _ = kv::bucket("state").delete("initial");
-    let script = format!("TARGET={}\n{DETECT}", shq(&stored("target")));
+    let target = stored("target");
+    // An install the host recorded: another account's 700 home then cannot
+    // read as "not installed".
+    let known = if target.is_empty() { "" } else { "KNOWN=1\n" };
+    let script = format!("TARGET={}\n{known}{DETECT}", shq(&target));
     let out = exec(&script, None, false)?;
     let parsed = String::from_utf8_lossy(&out.stdout);
     let mode = field(&parsed, "mode");
@@ -101,7 +95,6 @@ fn detect() -> Result<Status, Error> {
         tailscale: field(&parsed, "tailscale") == "1",
         init: field(&parsed, "init").to_string(),
         me: field(&parsed, "me").to_string(),
-        initial: field(&parsed, "initial") == "1",
     })
 }
 
@@ -116,7 +109,7 @@ impl Status {
             let path = format!("{}\n", config_path(self));
             let out = exec(READ_CONFIG, Some(&path), needs_root(&self.target))?;
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            put(&key, &text);
+            let _ = put(&key, &text);
             text
         };
         self.port = field(&text, "port").parse().unwrap_or(3770);
@@ -183,7 +176,6 @@ fn refresh_result(t: &L10n, status: &Status, serve: &Serve) -> UiActionResult {
 }
 
 fn take_initial(status: &Status) -> Option<String> {
-    if !status.initial { return None; }
     let stdin = format!("{}\n", status.dir);
     exec(TAKE_CREDENTIALS, Some(&stdin), needs_root(&status.target))
         .ok()
@@ -207,10 +199,15 @@ fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionRes
                 .then_some(status.owner.as_str())
         });
     let run = match run_user {
-        Some(user) => format!("runuser -u {} -- env SBM_PW=\"$pw\"", shq(user)),
-        None => "SBM_PW=\"$pw\"".to_string(),
+        // The password goes to the child on stdin: in argv it is readable with ps.
+        Some(user) => format!(
+            "printf '%s\\n' \"$pw\" | runuser -u {} -- sh -c 'IFS= read -r p; export SBM_PW=$p; exec {}'",
+            shq(user),
+            RESET_CMD
+        ),
+        None => format!("SBM_PW=\"$pw\" {RESET_CMD}"),
     };
-    let script = format!("set -eu\npw=$(cat)\ncd {}\n{run} {RESET_CMD}\n", shq(&status.dir));
+    let script = format!("set -eu\npw=$(cat)\ncd {}\n{run}\n", shq(&status.dir));
     exec(&script, Some(&format!("{password}\n")), needs_root(&status.target))?;
     Ok(UiActionResult::new()
         .set("draftPassword", "")
@@ -218,7 +215,8 @@ fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionRes
         .close_sheet())
 }
 
-/// `(current user, [other accounts])`, same filter as the installer's users.
+/// `(current user, [other accounts])`: the accounts the installer takes, minus
+/// root, which only ever gets the system service.
 fn list_users() -> (String, Vec<String>) {
     let Ok(out) = shell::exec(USERS, None) else {
         return (String::new(), Vec::new());
@@ -235,85 +233,41 @@ fn list_users() -> (String, Vec<String>) {
 
 fn user_rows(t: &L10n) -> Vec<Value> {
     let (who, users) = list_users();
-    let me = if who.is_empty() {
-        t.current_account().to_string()
-    } else {
-        format!("{} ({who})", t.current_account())
-    };
     let row = |name: &str, title: &str| json!({ "id": name, "name": name, "title": title });
-    std::iter::once(row("", &me))
+    let me = if who == "root" {
+        // The installer refuses a user service for root, and the system row
+        // below already is that install.
+        Vec::new()
+    } else if who.is_empty() {
+        vec![row("", t.current_account())]
+    } else {
+        vec![row("", &format!("{} ({who})", t.current_account()))]
+    };
+    me.into_iter()
         .chain(users.iter().filter(|name| **name != who).map(|name| row(name, name)))
         .collect()
 }
 
-/// `uninstall` asks the terminal before deleting the data directory. A job has
-/// no terminal to answer, so give it none: it then keeps the directory, and
-/// the plugin removes it itself when asked to purge.
-fn installer_run(kind: &str, run: &str) -> String {
-    if kind == "uninstall" {
-        format!("if command -v setsid >/dev/null 2>&1; then setsid -w {run} </dev/null; else {run} </dev/null; fi")
-    } else {
-        run.to_string()
-    }
-}
-
-/// `(script, runs as root)` for the installer, in the requested target.
-fn install_script(kind: &str, target: &str, status: &Status) -> (String, bool) {
-    let head = format!(
-        "set -eu\ntmp=$(mktemp)\ntrap 'rm -f \"$tmp\"' EXIT\ncurl -fsSL {} -o \"$tmp\"\n",
-        shq(INSTALL_URL)
-    );
-    let cmd = format!("sh \"$tmp\" {kind}");
-    let user = target.strip_prefix("user:").filter(|user| valid_user(user));
-    let (as_root, setup, run) = if status.init == "openrc" {
-        // OpenRC has only root-owned init scripts; --user picks the run
-        // account from SUDO_USER.
-        let (system, owner) = match target {
-            "system" => (true, ""),
-            "user" => (false, status.me.as_str()),
-            "openrc" => (
-                status.dir.starts_with("/opt/server-box-monitor"),
-                status.owner.as_str(),
-            ),
-            _ => (false, user.unwrap_or_default()),
-        };
-        let setup = if !system && !owner.is_empty() {
-            format!("SUDO_USER={} ", shq(owner))
-        } else {
-            String::new()
-        };
-        let run = format!("{cmd} {}", if system { "--system" } else { "--user" });
-        (true, setup, run)
-    } else if let Some(user) = user {
-        let setup = format!(
-            "home=$(awk -F: -v u={} '$1==u {{print $6; exit}}' /etc/passwd)\n\
-             [ -n \"$home\" ] || {{ echo 'unknown user' >&2; exit 2; }}\n\
-             chmod 644 \"$tmp\"\n",
-            shq(user)
-        );
-        let run = format!(
-            "runuser -u {} -- env HOME=\"$home\" XDG_DATA_HOME= XDG_CONFIG_HOME= {cmd} --user",
-            shq(user)
-        );
-        (true, setup, run)
-    } else if target == "system" {
-        (true, String::new(), format!("{cmd} --system"))
-    } else {
-        (false, String::new(), format!("{cmd} --user"))
-    };
-    (format!("{head}{setup}{}\n", installer_run(kind, &run)), as_root)
-}
-
 fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Error> {
+    if !valid_target(target) {
+        return Err(Error::InvalidArgument("target".into()));
+    }
     let status = detect()?;
     if kind != "install" && (status.mode == "none" || target != status.target) {
         return Err(Error::FailedPrecondition(t.not_installed().into()));
     }
-    let (mut script, as_root) = install_script(kind, target, &status);
+    let plan_host = Host { init: &status.init, me: &status.me, dir: &status.dir, owner: &status.owner };
+    let (mut script, as_root) = install_script(kind, target, &plan_host);
     if kind == "uninstall" && purge {
         // After the installer: it keeps the data directory when it has no
-        // terminal to ask on, so the removal belongs here.
-        script.push_str(&format!("rm -rf -- {}\n", shq(&status.dir)));
+        // terminal to ask on, so the removal belongs here. Removed as the
+        // owner, so a symlinked parent cannot aim it outside their home.
+        let dir = shq(&status.dir);
+        script.push_str(&match status.owner.as_str() {
+            owner if as_root && !owner.is_empty() && owner != status.me && valid_user(owner) =>
+                format!("runuser -u {} -- rm -rf -- {dir}\n", shq(owner)),
+            _ => format!("rm -rf -- {dir}\n"),
+        });
     }
     let code = if as_root { job::run_root(&script) } else { job::run(&script) }?;
     if code != 0 {
@@ -321,14 +275,15 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
     }
     match kind {
         "install" => {
-            put("target", target);
+            put("target", target)?;
             let mut installed = detect()?;
+            // Warming the cache; the install already succeeded.
             if installed.mode != "none" {
-                installed.load_config(false)?;
+                let _ = installed.load_config(false);
             }
         }
         "uninstall" => {
-            put("target", "");
+            put("target", "")?;
             let _ = kv::bucket("state").delete(&format!("config:{target}"));
         }
         _ => {}
@@ -348,9 +303,6 @@ fn start_job(kind: &str, target: &str, purge: bool, t: &L10n) -> UiActionResult 
     };
     UiActionResult::new()
         .close_sheet()
-        // Whatever the card held belongs to the install being replaced.
-        .set("hasInitial", false)
-        .set("initialPassword", "")
         .run_job(kind, Some(args), Some(title.to_string()))
 }
 
@@ -384,7 +336,9 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
             let poll = action == "refresh";
             status.load_config(poll)?;
             let result = refresh_result(t, &status, &status.serve(poll));
-            // Read and delete in one step; the file never outlives the read.
+            // A poll must never prompt for sudo; the file only goes once a
+            // password came out of it, so reading it twice is harmless.
+            if poll { return Ok(result); }
             return Ok(match take_initial(&status) {
                 Some(password) => result.set("hasInitial", true).set("initialPassword", password),
                 None => result,
@@ -409,7 +363,9 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
             if host == ALL {
                 status.load_config(false)?;
                 let serve = status.serve(false);
-                if serve != Serve::Off {
+                // A mapping we could not read is not evidence of one: blocking
+                // on it leaves the address unchangeable while tailscale hiccups.
+                if matches!(serve, Serve::Monitor { .. } | Serve::Other) {
                     return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.close_serve_first()));
                 }
             }
@@ -443,7 +399,9 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
             .open_sheet("install_mode")),
         "install_for_user" => {
             let target = match Payload(&args).opt_str("user") {
-                Some("system") => "system".to_string(),
+                // Reserved, so an account actually named "system" keeps its own
+                // row instead of becoming the system service.
+                Some("@system") => "system".to_string(),
                 Some(user) if valid_user(user) => format!("user:{user}"),
                 _ => "user".to_string(),
             };
@@ -502,13 +460,3 @@ impl bindings::exports::shy::monitor_manager::jobs::Guest for Plugin {
 }
 
 bindings::export!(Plugin with_types_in bindings);
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn uninstall_never_gets_a_terminal_to_wait_on() {
-        let run = super::installer_run("uninstall", "sh \"$tmp\" uninstall --system");
-        assert!(run.contains("setsid -w") && run.contains("</dev/null"), "{run}");
-        assert_eq!(super::installer_run("install", "sh x"), "sh x");
-    }
-}
