@@ -63,7 +63,12 @@ case "$mode" in
       pgrep -u "$owner" -f server_box_monitor >/dev/null 2>&1 && running=1
     fi ;;
   system) systemctl is-active --quiet server_box_monitor.service && running=1 ;;
-  openrc) rc-service server-box-monitor status >/dev/null 2>&1 && running=1 ;;
+  openrc)
+    if rc-service server-box-monitor status >/dev/null 2>&1; then
+      running=1
+    elif pgrep -u "$owner" -f server_box_monitor >/dev/null 2>&1; then
+      running=1
+    fi ;;
 esac
 tailscale=0
 command -v tailscale >/dev/null 2>&1 && tailscale=1
@@ -184,6 +189,7 @@ messages! {
     generate = ("Generate", "生成"),
     save = ("Reset", "重置"),
     empty_password = ("Enter or generate a password first", "请先输入或生成密码"),
+    password_too_short = ("Password must be at least 8 characters", "密码至少 8 位"),
     done = ("Done", "完成"),
     failed = ("Failed", "失败"),
     refresh = ("Refresh", "刷新"),
@@ -439,7 +445,7 @@ fn build_spec(lang: Lang) -> UiSpec {
                 ),
             ),
         )
-        .init_action("refresh")
+        .init_action("sync")
         .refresh_action("sync")
         .poll(5000, "refresh")
         .header_action(UiHeaderAction::new(
@@ -491,6 +497,27 @@ fn set_insecure(text: &str, on: bool) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// Whether `[remote_access] allow_insecure` is currently enabled.
+fn insecure_enabled(text: &str) -> bool {
+    let mut in_section = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_section = line == "[remote_access]";
+            continue;
+        }
+        if !in_section || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "allow_insecure" {
+                return value.split_whitespace().next() == Some("true");
+            }
+        }
+    }
+    false
 }
 
 /// The file is a short notice with a `password:` line; only that value is
@@ -645,39 +672,41 @@ mod wasm {
         (status.mode != "none").then_some(status)
     }
 
-    /// Reads port and plaintext-HTTP state as the file owner and keeps them in
-    /// the store; the 5s poll then repeats them from there.
-    fn cache_config() {
-        let Some(status) = installed_status() else {
-            return;
-        };
+    /// Reads port, plaintext-HTTP and Tailscale state as the file owner and
+    /// keeps them in the store; the 5s poll repeats them from there.
+    fn cache_config() -> Status {
+        let mut status = detect();
+        if status.mode == "none" {
+            return status;
+        }
         let stdin = format!("{}\n", config_path(&status));
-        let Ok(out) = exec(READ_CONFIG, Some(&stdin), needs_root(&status.target)) else {
-            return;
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        put("port", field(&text, "port"));
-        put("insecure", field(&text, "insecure"));
-    }
-
-    fn sync(t: &T) -> Result<UiActionResult, Error> {
-        cache_config();
-        refresh(t)
+        if let Ok(out) = exec(READ_CONFIG, Some(&stdin), needs_root(&status.target)) {
+            let text = String::from_utf8_lossy(&out.stdout);
+            status.port = field(&text, "port").parse().unwrap_or(3770);
+            status.insecure = field(&text, "insecure") == "1";
+            put("port", &status.port.to_string());
+            put("insecure", if status.insecure { "1" } else { "0" });
+        }
+        let serve = status.tailscale && served(status.port);
+        put("serve", if serve { "1" } else { "0" });
+        status
     }
 
     fn served(port: u16) -> bool {
-        let Ok(out) = shell::exec("tailscale serve status --json", None) else {
-            return false;
+        let script = "tailscale serve status --json";
+        let out = match shell::exec(script, None) {
+            Ok(out) if out.status == 0 => Ok(out),
+            _ => exec(script, None, true),
         };
-        out.status == 0
-            && serves_port(&String::from_utf8_lossy(&out.stdout), port)
+        out.is_ok_and(|out| {
+            serves_port(&String::from_utf8_lossy(&out.stdout), port)
+        })
     }
 
-    fn refresh(t: &T) -> Result<UiActionResult, Error> {
-        let status = detect();
-        let serve = status.tailscale && served(status.port);
+    fn refresh_result(t: &T, status: &Status) -> UiActionResult {
+        let serve = status.tailscale && stored("serve") == "1";
         let password = stored("initial");
-        Ok(UiActionResult::new()
+        UiActionResult::new()
             .set("installed", status.mode != "none")
             .set("modeLabel", t.mode_label(&status.mode, &status.target))
             .set("stateLabel", if status.running { t.running() } else { t.stopped() })
@@ -690,7 +719,15 @@ mod wasm {
                 if serve { t.serve_enabled() } else { t.serve_disabled() },
             )
             .set("hasInitial", !password.is_empty())
-            .set("initialPassword", password))
+            .set("initialPassword", password)
+    }
+
+    fn sync(t: &T) -> Result<UiActionResult, Error> {
+        Ok(refresh_result(t, &cache_config()))
+    }
+
+    fn refresh(t: &T) -> Result<UiActionResult, Error> {
+        Ok(refresh_result(t, &detect()))
     }
 
     fn restart(target: &str) -> Result<(), Error> {
@@ -744,7 +781,7 @@ mod wasm {
         let path = config_path(&status);
         let current = exec(&format!("cat {}", shq(&path)), None, as_root)?;
         let text = String::from_utf8_lossy(&current.stdout).to_string();
-        let target_value = !status.insecure;
+        let target_value = !insecure_enabled(&text);
         let new = format!("{path}\n{}", set_insecure(&text, target_value));
         exec(WRITE_CONFIG, Some(&new), as_root)?;
         put("insecure", if target_value { "1" } else { "0" });
@@ -758,9 +795,12 @@ mod wasm {
         let Some(status) = installed_status() else {
             return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
         };
-        let password = args["draftPassword"].as_str().unwrap_or_default().to_string();
-        if password.len() < 8 {
+        let password = args["draftPassword"].as_str().unwrap_or_default();
+        if password.is_empty() {
             return Ok(UiActionResult::new().toast(UiTone::Danger, t.empty_password()));
+        }
+        if password.len() < 8 {
+            return Ok(UiActionResult::new().toast(UiTone::Danger, t.password_too_short()));
         }
         let run_user = status
             .target
@@ -775,7 +815,7 @@ mod wasm {
             None => "SBM_PW=\"$pw\"".to_string(),
         };
         let script = format!(
-            "set -eu\nIFS= read -r pw\ncd {}\n{run} {RESET_CMD}\n",
+            "set -eu\npw=$(cat)\ncd {}\n{run} {RESET_CMD}\n",
             shq(&status.dir)
         );
         exec(
@@ -854,7 +894,7 @@ mod wasm {
                     "{head}home=$(awk -F: -v u={} '$1==u {{print $6; exit}}' /etc/passwd)\n\
                      [ -n \"$home\" ] || {{ echo 'unknown user' >&2; exit 2; }}\n\
                      chmod 644 \"$tmp\"\n\
-                     runuser -u {} -- env HOME=\"$home\" sh \"$tmp\" {kind} --user\n",
+                     runuser -u {} -- env HOME=\"$home\" XDG_DATA_HOME= XDG_CONFIG_HOME= sh \"$tmp\" {kind} --user\n",
                     shq(user),
                     shq(user)
                 ),
@@ -869,7 +909,7 @@ mod wasm {
     }
 
     fn capture_initial(target: &str) {
-        let Some(dir) = app_dir(target) else {
+        let Some(dir) = app_dir() else {
             return;
         };
         let stdin = format!("{dir}\n");
@@ -884,7 +924,7 @@ mod wasm {
     fn run_job(kind: &str, target: &str, purge: bool, t: &T) -> Result<String, Error> {
         let (script, as_root) = install_script(kind, target, &detect());
         // Detection keys on the unit, which the uninstaller deletes.
-        let purge_dir = if kind == "uninstall" && purge { app_dir(target) } else { None };
+        let purge_dir = if kind == "uninstall" && purge { app_dir() } else { None };
         let code = if as_root {
             job::run_root(&script)
         } else {
@@ -906,28 +946,15 @@ mod wasm {
                     let _ = exec(&format!("rm -rf {}", shq(&dir)), None, as_root);
                 }
                 put("target", "");
+                put("serve", "0");
             }
             _ => {}
         }
         Ok(format!("{kind}: {}", t.done()))
     }
 
-    /// Installer directory for a target, without relying on `$HOME` of the login
-    /// user.
-    fn app_dir(target: &str) -> Option<String> {
-        match target.strip_prefix("user:") {
-            Some(user) if valid_user(user) => {
-                let out = exec(
-                    &format!("awk -F: -v u={} '$1==u {{print $6; exit}}' /etc/passwd", shq(user)),
-                    None,
-                    false,
-                )
-                .ok()?;
-                let home = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                Some(format!("{home}/.local/share/server-box-monitor"))
-            }
-            _ => installed_status().map(|status| status.dir),
-        }
+    fn app_dir() -> Option<String> {
+        installed_status().map(|status| status.dir)
     }
 
     fn start_job(target: &str, kind: &str, purge: bool, t: &T) -> UiActionResult {
@@ -973,19 +1000,24 @@ mod wasm {
                 Ok(UiActionResult::new().toast(UiTone::Success, t.done()))
             }
             "copy_serve_url" => {
-                let port = detect().port;
-                Ok(match serve_url(port)? {
+                let status = cache_config();
+                if status.mode == "none" {
+                    return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
+                }
+                Ok(match serve_url(status.port)? {
                     Some(url) => UiActionResult::new().copy(url).toast(UiTone::Info, t.copied()),
                     None => UiActionResult::new().toast(UiTone::Danger, t.failed()),
                 })
             }
             "toggle_insecure" => toggle_insecure(&t),
             "serve_on" | "serve_off" => {
-                let Some(status) = installed_status() else {
+                let status = cache_config();
+                if status.mode == "none" {
                     return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
-                };
+                }
                 let on = action_id == "serve_on";
                 set_serve(status.port, on)?;
+                put("serve", if on { "1" } else { "0" });
                 Ok(UiActionResult::new()
                     .set("serve", on)
                     .set(
@@ -1111,6 +1143,14 @@ mod tests {
         let t = T(Lang::En);
         assert!(matches!(build_card(&t, "none", false, 3770), UiNode::Card { .. }));
         assert!(matches!(build_card(&t, "user", true, 3770), UiNode::Card { .. }));
+    }
+
+    #[test]
+    fn reads_insecure_from_the_file() {
+        assert!(insecure_enabled("[remote_access]\nallow_insecure = true\n"));
+        assert!(!insecure_enabled("[remote_access]\nallow_insecure = false\n"));
+        assert!(!insecure_enabled("[remote_access]\n# allow_insecure = true\n"));
+        assert!(!insecure_enabled("[other]\nallow_insecure = true\n"));
     }
 
     #[test]
