@@ -11,10 +11,9 @@ server, including Tailscale HTTPS serving and plaintext-HTTP access.
 - **Localized.** All 17 ServerBox locales live in `l10n.toml` and are loaded
   at compile time with `define_l10n!`.
 - **Config edits.** Changing `[server] host` or `[remote_access] allow_insecure`
-  updates just that setting and restarts Monitor. Serve is managed separately.
-- **Tailscale HTTPS.** The panel checks the HTTPS mapping, local backend listener
-  and tailnet listeners on the Monitor port. A single bound family is shown as
-  IPv4 or IPv6. This checks sockets, not the TLS handshake.
+  updates just that setting and asks for a restart. Serve is managed separately.
+- **Tailscale HTTPS.** The panel checks whether Tailscale serves the Monitor port
+  over HTTPS and shows the URL; it does not check the TLS handshake.
 
 ## Layout
 
@@ -27,7 +26,7 @@ src/lib.rs         entry module
 src/ui.rs          declarative UI, sheets, card
 src/host.rs        action handlers, jobs, store (wasm32 only)
 src/config.rs      config.toml edits and initial password parsing
-src/serve.rs       Tailscale mapping and listener checks
+src/serve.rs       Tailscale serve mapping
 src/scripts.rs     shell scripts used by the host layer
 ```
 

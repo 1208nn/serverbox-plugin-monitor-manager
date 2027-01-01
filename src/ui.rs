@@ -1,4 +1,4 @@
-use crate::{config::{ALL, LOOPBACK}, l10n::L10n, serve::{Listeners, Serve}};
+use crate::{config::{ALL, LOOPBACK}, l10n::L10n, serve::Serve};
 use sbm_plugin_sdk::{
     UiActionResult, UiActionSpec, UiHeaderAction, UiNode, UiOption, UiSheetSpec, UiSpec,
     i18n::Lang,
@@ -14,7 +14,6 @@ fn rbtn(id: &str, label: &str, icon: &str) -> UiNode {
 fn sbtn(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
     btn(id, label, icon, UiActionSpec::open_sheet(sheet))
 }
-/// A settings entry that opens its sheet.
 fn entry(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
     UiNode::list_tile(label).leading_icon(icon).action_id(id)
         .action(UiActionSpec::open_sheet(sheet)).build()
@@ -31,16 +30,7 @@ pub(crate) fn serve_controls(t: &L10n, host: &str, serve: &Serve) -> UiActionRes
         Serve::Off => (t.serve_disabled().to_string(), ""),
         Serve::Unknown => (t.common().unknown().to_string(), ""),
         Serve::Other => (t.port_in_use().to_string(), ""),
-        Serve::Monitor { url, listeners } => {
-            let label = match listeners {
-                Listeners::Unknown => t.common().unknown().to_string(),
-                Listeners::Inactive => t.serve_inactive().to_string(),
-                Listeners::Ipv4 => format!("{} (IPv4)", t.common().enabled()),
-                Listeners::Ipv6 => format!("{} (IPv6)", t.common().enabled()),
-                Listeners::Dual => t.common().enabled().to_string(),
-            };
-            (label, url.as_str())
-        }
+        Serve::Monitor { url } => (t.common().enabled().to_string(), url.as_str()),
     };
     UiActionResult::new()
         .set("host", host)
@@ -112,7 +102,7 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         .state("serveLabel", json!(t.serve_disabled()))
         .state("hasInitial", json!(false))
         .state("initialPassword", json!(""))
-        .state("systemRows", json!([]))
+        .state("systemRows", json!([{ "id": "system", "name": "system", "title": t.install_system() }]))
         .state("userRows", json!([]))
         .state("draftPassword", json!(""))
         .state("purge", json!(false))
@@ -152,10 +142,7 @@ pub(crate) fn build_card(t: &L10n, mode: &str, running: bool, port: u16) -> UiNo
         return UiNode::hidden();
     }
     let state = if running { t.common().running() } else { t.common().stopped() };
-    UiNode::card(
-        Some(t.title()),
-        vec![UiNode::text(format!("{state} · :{port}")).build()],
-    )
+    UiNode::card(Some(t.title()), vec![UiNode::text(format!("{state} · :{port}")).build()])
 }
 
 #[cfg(test)]
@@ -177,10 +164,10 @@ mod tests {
     fn serve_and_listen_controls_allow_recovering_from_conflict() {
         let t = L10n(Lang::Zh);
         let controls = |host, serve| serve_controls(&t, host, serve).patch;
-        let serve = Serve::Monitor { url: "https://box.ts.net:3770/".into(), listeners: Listeners::Ipv6 };
+        let serve = Serve::Monitor { url: "https://box.ts.net:3770/".into() };
         assert_eq!(controls(ALL, &Serve::Off)["serveBlocked"], true);
         assert_eq!(controls(LOOPBACK, &Serve::Off)["serveBlocked"], false);
-        assert_eq!(controls(ALL, &serve)["serveLabel"], format!("{} (IPv6)", t.common().enabled()));
+        assert_eq!(controls(ALL, &serve)["serveLabel"], t.common().enabled());
         assert_eq!(controls(LOOPBACK, &Serve::Other)["serve"], false);
         assert_eq!(controls(LOOPBACK, &Serve::Other)["serveBlocked"], true);
     }

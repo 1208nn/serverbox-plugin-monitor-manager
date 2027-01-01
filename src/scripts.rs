@@ -46,10 +46,10 @@ esac
 version=""
 if [ "$mode" != none ] && [ -x "$dir/server_box_monitor" ]; then
   v=$("$dir/server_box_monitor" --version 2>/dev/null | head -n1)
-  case "$v" in *" "*) version=${v#* } ;; *) version=$v ;; esac
+  version=${v#* }
 fi
 initial=0
-if [ "$mode" != none ] && [ -f "$dir/initial-admin-credentials.txt" ]; then initial=1; fi
+[ "$mode" != none ] && [ -f "$dir/initial-admin-credentials.txt" ] && initial=1
 tailscale=0
 command -v tailscale >/dev/null 2>&1 && tailscale=1
 init=none
@@ -74,12 +74,7 @@ awk -F= '
 ' "$path"
 "#;
 
-pub(crate) const SERVE_STATUS: &str = r#"if ips=$(tailscale ip 2>/dev/null) && sockets=$(ss -Hltn "sport = :$port" 2>/dev/null); then
-  printf '%s\n%s\n' "$ips" "$sockets"
-fi
-printf '%s\n' '---'
-tailscale serve status --json
-"#;
+pub(crate) const SERVE_STATUS: &str = "tailscale serve status --json";
 
 pub(crate) const USERS: &str = r#"set -u
 printf 'WHO\t%s\n' "$(id -un)"

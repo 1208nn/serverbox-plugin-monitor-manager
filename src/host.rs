@@ -70,21 +70,14 @@ fn config_path(status: &Status) -> String {
 
 fn exec(script: &str, stdin: Option<&str>, as_root: bool) -> Result<Output, Error> {
     let input = stdin.map(str::as_bytes);
-    let out = if as_root {
-        match input {
-            Some(bytes) => root::exec_stdin(script, bytes),
-            None => root::exec(script),
-        }
-    } else {
-        shell::exec(script, input)
+    let out = match (as_root, input) {
+        (true, Some(bytes)) => root::exec_stdin(script, bytes),
+        (true, None) => root::exec(script),
+        (false, input) => shell::exec(script, input),
     }
     .map_err(|e| Error::Unavailable(format!("{e:?}")))?;
-    if out.status != 0 {
-        return Err(Error::Internal(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    Ok(out)
+    if out.status == 0 { return Ok(out); }
+    Err(Error::Internal(String::from_utf8_lossy(&out.stderr).trim().to_string()))
 }
 
 fn detect() -> Result<Status, Error> {
@@ -138,16 +131,27 @@ impl Status {
 
     fn serve(&self, poll: bool) -> Serve {
         if !self.tailscale || self.mode == "none" { return Serve::Off; }
-        let script = format!("port={}\n{SERVE_STATUS}", self.port);
-        let out = match exec(&script, None, false) {
-            Err(_) if !poll => exec(&script, None, true),
+        let out = match exec(SERVE_STATUS, None, false) {
+            Err(_) if !poll => exec(SERVE_STATUS, None, true),
             result => result,
         };
         match out {
-            Ok(out) => Serve::parse(&String::from_utf8_lossy(&out.stdout), self.port, self.running),
+            Ok(out) => Serve::parse(&String::from_utf8_lossy(&out.stdout), self.port),
             Err(_) => Serve::Unknown,
         }
     }
+}
+
+fn edit_config(status: &Status, edit: impl FnOnce(&str) -> String) -> Result<(), Error> {
+    let as_root = needs_root(&status.target);
+    let path = config_path(status);
+    let out = exec(&format!("cat {}", shq(&path)), None, as_root)?;
+    let text = String::from_utf8(out.stdout).map_err(|e| Error::Internal(e.to_string()))?;
+    let new = edit(&text);
+    if new == text {
+        return Ok(());
+    }
+    exec(WRITE_CONFIG, Some(&format!("{path}\n{new}")), as_root).map(|_| ())
 }
 
 fn mode_label(t: &L10n, mode: &str, target: &str) -> String {
@@ -186,38 +190,6 @@ fn take_initial(status: &Status) -> Option<String> {
         .and_then(|out| parse_initial(&String::from_utf8_lossy(&out.stdout)))
 }
 
-fn edit_config(status: &Status, edit: impl FnOnce(&str) -> String) -> Result<(), Error> {
-    let as_root = needs_root(&status.target);
-    let path = config_path(status);
-    let out = exec(&format!("cat {}", shq(&path)), None, as_root)?;
-    let text = String::from_utf8(out.stdout).map_err(|e| Error::Internal(e.to_string()))?;
-    let new = edit(&text);
-    if new == text {
-        return Ok(());
-    }
-    exec(WRITE_CONFIG, Some(&format!("{path}\n{new}")), as_root).map(|_| ())
-}
-
-fn restart(status: &Status) -> Result<(), Error> {
-    let target = status.target.as_str();
-    let script = match target {
-        "system" => RESTART_SYSTEM.to_string(),
-        "openrc" => RESTART_OPENRC.to_string(),
-        "user" => RESTART_USER.to_string(),
-        other => {
-            let user = other.trim_start_matches("user:");
-            if !valid_user(user) {
-                return Err(Error::FailedPrecondition("invalid user".into()));
-            }
-            let q = shq(user);
-            format!(
-                "uid=$(id -u {q})\nrunuser -u {q} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart server_box_monitor.service"
-            )
-        }
-    };
-    exec(&script, None, needs_root(target)).map(|_| ())
-}
-
 fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
     let password = Payload(args).str("draftPassword");
     if password.is_empty() {
@@ -238,15 +210,8 @@ fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionRes
         Some(user) => format!("runuser -u {} -- env SBM_PW=\"$pw\"", shq(user)),
         None => "SBM_PW=\"$pw\"".to_string(),
     };
-    let script = format!(
-        "set -eu\npw=$(cat)\ncd {}\n{run} {RESET_CMD}\n",
-        shq(&status.dir)
-    );
-    exec(
-        &script,
-        Some(&format!("{password}\n")),
-        needs_root(&status.target),
-    )?;
+    let script = format!("set -eu\npw=$(cat)\ncd {}\n{run} {RESET_CMD}\n", shq(&status.dir));
+    exec(&script, Some(&format!("{password}\n")), needs_root(&status.target))?;
     Ok(UiActionResult::new()
         .set("draftPassword", "")
         .toast(UiTone::Success, t.done())
@@ -281,10 +246,6 @@ fn user_rows(t: &L10n) -> Vec<Value> {
         .collect()
 }
 
-fn system_rows(t: &L10n) -> Vec<Value> {
-    vec![json!({ "id": "system", "name": "system", "title": t.install_system() })]
-}
-
 /// `uninstall` asks the terminal before deleting the data directory. A job has
 /// no terminal to answer, so give it none: it then keeps the directory, and
 /// the plugin removes it itself when asked to purge.
@@ -302,10 +263,9 @@ fn install_script(kind: &str, target: &str, status: &Status) -> (String, bool) {
         "set -eu\ntmp=$(mktemp)\ntrap 'rm -f \"$tmp\"' EXIT\ncurl -fsSL {} -o \"$tmp\"\n",
         shq(INSTALL_URL)
     );
-    let user_target = target
-        .strip_prefix("user:")
-        .filter(|user| valid_user(user));
-    if status.init == "openrc" {
+    let cmd = format!("sh \"$tmp\" {kind}");
+    let user = target.strip_prefix("user:").filter(|user| valid_user(user));
+    let (as_root, setup, run) = if status.init == "openrc" {
         // OpenRC has only root-owned init scripts; --user picks the run
         // account from SUDO_USER.
         let (system, owner) = match target {
@@ -315,36 +275,33 @@ fn install_script(kind: &str, target: &str, status: &Status) -> (String, bool) {
                 status.dir.starts_with("/opt/server-box-monitor"),
                 status.owner.as_str(),
             ),
-            _ => (false, user_target.unwrap_or_default()),
+            _ => (false, user.unwrap_or_default()),
         };
-        let mut script = head;
-        if !system && !owner.is_empty() {
-            script.push_str(&format!("SUDO_USER={} ", shq(owner)));
-        }
-        let flag = if system { "--system" } else { "--user" };
-        script.push_str(&installer_run(kind, &format!("sh \"$tmp\" {kind} {flag}")));
-        script.push('\n');
-        return (script, true);
-    }
-    if let Some(user) = user_target {
-        return (
-            format!(
-                "{head}home=$(awk -F: -v u={} '$1==u {{print $6; exit}}' /etc/passwd)\n\
-                 [ -n \"$home\" ] || {{ echo 'unknown user' >&2; exit 2; }}\n\
-                 chmod 644 \"$tmp\"\n\
-                 {}\n",
-                shq(user),
-                installer_run(
-                    kind,
-                    &format!("runuser -u {} -- env HOME=\"$home\" XDG_DATA_HOME= XDG_CONFIG_HOME= sh \"$tmp\" {kind} --user", shq(user))
-                )
-            ),
-            true,
+        let setup = if !system && !owner.is_empty() {
+            format!("SUDO_USER={} ", shq(owner))
+        } else {
+            String::new()
+        };
+        let run = format!("{cmd} {}", if system { "--system" } else { "--user" });
+        (true, setup, run)
+    } else if let Some(user) = user {
+        let setup = format!(
+            "home=$(awk -F: -v u={} '$1==u {{print $6; exit}}' /etc/passwd)\n\
+             [ -n \"$home\" ] || {{ echo 'unknown user' >&2; exit 2; }}\n\
+             chmod 644 \"$tmp\"\n",
+            shq(user)
         );
-    }
-    let flag = if target == "system" { "--system" } else { "--user" };
-    let run = installer_run(kind, &format!("sh \"$tmp\" {kind} {flag}"));
-    (format!("{head}{run}\n"), target == "system")
+        let run = format!(
+            "runuser -u {} -- env HOME=\"$home\" XDG_DATA_HOME= XDG_CONFIG_HOME= {cmd} --user",
+            shq(user)
+        );
+        (true, setup, run)
+    } else if target == "system" {
+        (true, String::new(), format!("{cmd} --system"))
+    } else {
+        (false, String::new(), format!("{cmd} --user"))
+    };
+    (format!("{head}{setup}{}\n", installer_run(kind, &run)), as_root)
 }
 
 fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Error> {
@@ -358,11 +315,7 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
         // terminal to ask on, so the removal belongs here.
         script.push_str(&format!("rm -rf -- {}\n", shq(&status.dir)));
     }
-    let code = if as_root {
-        job::run_root(&script)
-    } else {
-        job::run(&script)
-    }?;
+    let code = if as_root { job::run_root(&script) } else { job::run(&script) }?;
     if code != 0 {
         return Err(Error::Internal(format!("{} ({kind}): exit {code}", t.common().failed())));
     }
@@ -383,7 +336,7 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
     Ok(format!("{kind}: {}", t.done()))
 }
 
-fn start_job(target: &str, kind: &str, purge: bool, t: &L10n) -> UiActionResult {
+fn start_job(kind: &str, target: &str, purge: bool, t: &L10n) -> UiActionResult {
     let title = match kind {
         "install" => t.common().install(),
         "upgrade" => t.upgrade(),
@@ -399,6 +352,26 @@ fn start_job(target: &str, kind: &str, purge: bool, t: &L10n) -> UiActionResult 
         .set("hasInitial", false)
         .set("initialPassword", "")
         .run_job(kind, Some(args), Some(title.to_string()))
+}
+
+fn restart(status: &Status) -> Result<(), Error> {
+    let target = status.target.as_str();
+    let script = match target {
+        "system" => RESTART_SYSTEM.to_string(),
+        "openrc" => RESTART_OPENRC.to_string(),
+        "user" => RESTART_USER.to_string(),
+        other => {
+            let user = other.trim_start_matches("user:");
+            if !valid_user(user) {
+                return Err(Error::FailedPrecondition("invalid user".into()));
+            }
+            let q = shq(user);
+            format!(
+                "uid=$(id -u {q})\nrunuser -u {q} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart server_box_monitor.service"
+            )
+        }
+    };
+    exec(&script, None, needs_root(target)).map(|_| ())
 }
 
 fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
@@ -417,8 +390,8 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
                 None => result,
             });
         }
-        "start_uninstall" => return Ok(start_job(&status.target, "uninstall", Payload(args).bool("purge"), t)),
-        "upgrade" => return Ok(start_job(&status.target, "upgrade", false, t)),
+        "start_uninstall" => return Ok(start_job("uninstall", &status.target, Payload(args).bool("purge"), t)),
+        "upgrade" => return Ok(start_job("upgrade", &status.target, false, t)),
         "reset_password" => return reset_password(&status, args, t),
         "restart" => {
             restart(&status)?;
@@ -466,7 +439,6 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
     let args: Value = serde_json::from_str(payload).unwrap_or_default();
     match action_id {
         "install_picker" => Ok(UiActionResult::new()
-            .set("systemRows", json!(system_rows(&t)))
             .set("userRows", json!(user_rows(&t)))
             .open_sheet("install_mode")),
         "install_for_user" => {
@@ -475,7 +447,7 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
                 Some(user) if valid_user(user) => format!("user:{user}"),
                 _ => "user".to_string(),
             };
-            Ok(start_job(&target, "install", false, &t))
+            Ok(start_job("install", &target, false, &t))
         }
         "generate_password" => {
             let out = exec(RANDOM_PASSWORD, None, false)?;
