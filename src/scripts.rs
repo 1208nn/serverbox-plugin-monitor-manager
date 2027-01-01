@@ -5,7 +5,9 @@
 /// shortcut: that account's XDG_DATA_HOME is not honoured.
 pub(crate) const DETECT: &str = include_str!("detect.sh");
 
-/// Only return panel fields; config.toml can also contain secrets.
+/// Only return panel fields; config.toml can also contain secrets. `.env`
+/// outranks config.toml for the listen address (`SBM_HOST`), so it is read
+/// here too and the panel shows what the monitor actually binds.
 pub(crate) const READ_CONFIG: &str = r#"set -eu
 IFS= read -r path
 [ -f "$path" ] || exit 0
@@ -17,6 +19,26 @@ awk -F= '
   }
   section=="[remote_access]" && $1=="allow_insecure" { print "insecure=" $2 }
 ' "$path"
+envf=${path%/*}/.env
+if [ -f "$envf" ]; then
+  sed -n 's/^SBM_HOST=//p' "$envf" | tail -n 1 | tr -d '\042\047' | sed 's|^|env_host=|'
+fi
+"#;
+
+/// Rewrites `SBM_HOST` in a `.env`, keeping the file's owner and mode.
+pub(crate) const SET_ENV_HOST: &str = r#"set -eu
+IFS= read -r path
+IFS= read -r host
+[ -f "$path" ] || exit 0
+own=$(stat -c '%u:%g' "$path" 2>/dev/null || stat -f '%u:%g' "$path")
+mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path")
+t=$(mktemp "$path.sbtmp.XXXXXX")
+trap 'rm -f "$t"' EXIT
+sed "s|^SBM_HOST=.*|SBM_HOST=$host|" "$path" > "$t"
+[ "$(id -u)" -eq 0 ] && chown "$own" "$t"
+chmod "$mode" "$t"
+mv -f "$t" "$path"
+printf 'OK\n'
 "#;
 
 pub(crate) const SERVE_STATUS: &str = "tailscale serve status --json";

@@ -19,7 +19,11 @@ fn sbtn(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
     btn(id, label, icon, UiActionSpec::open_sheet(sheet))
 }
 fn cond(key: &str, then: Vec<UiNode>, otherwise: Vec<UiNode>) -> UiNode {
-    UiNode::cond(key).truthy(true).then(then).otherwise(otherwise).build()
+    UiNode::cond(key)
+        .truthy(true)
+        .then(then)
+        .otherwise(otherwise)
+        .build()
 }
 fn when(key: &str, children: Vec<UiNode>) -> UiNode {
     cond(key, children, Vec::new())

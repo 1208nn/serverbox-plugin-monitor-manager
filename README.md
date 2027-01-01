@@ -16,7 +16,9 @@ server, including Tailscale HTTPS serving and plaintext-HTTP access.
 - **Localized.** All 17 ServerBox locales live in `l10n.toml` and are loaded
   at compile time with `define_l10n!`.
 - **Config edits.** Changing `[server] host` or `[remote_access] allow_insecure`
-  updates just that setting and asks for a restart. Serve is managed separately.
+  updates just that setting and asks for a restart. The installer's `.env` sets
+  `SBM_HOST`, which outranks `[server] host`, so the listen address is read
+  from and written to `.env` when it sets one. Serve is managed separately.
 - **Tailscale HTTPS.** The panel checks whether Tailscale serves the Monitor port
   over HTTPS and shows the URL; it does not check the TLS handshake.
 

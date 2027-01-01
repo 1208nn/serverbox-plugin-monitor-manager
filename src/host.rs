@@ -25,6 +25,8 @@ struct Status {
     running: bool,
     port: u16,
     host: String,
+    /// `.env` sets `SBM_HOST`, which outranks `[server] host`.
+    env_host: bool,
     insecure: bool,
     version: String,
     tailscale: bool,
@@ -64,6 +66,10 @@ fn config_path(status: &Status) -> String {
     format!("{}/config.toml", status.dir.trim_end_matches('/'))
 }
 
+fn env_path(status: &Status) -> String {
+    format!("{}/.env", status.dir.trim_end_matches('/'))
+}
+
 fn exec(script: &str, stdin: Option<&str>, as_root: bool) -> Result<Output, Error> {
     let input = stdin.map(str::as_bytes);
     let out = match (as_root, input) {
@@ -98,6 +104,7 @@ fn detect() -> Result<Status, Error> {
         running: field(&parsed, "running") == "1",
         port: 3770,
         host: ALL.into(),
+        env_host: false,
         insecure: false,
         version: field(&parsed, "version").to_string(),
         tailscale: field(&parsed, "tailscale") == "1",
@@ -123,7 +130,15 @@ impl Status {
             text
         };
         self.port = field(&text, "port").parse().unwrap_or(3770);
-        self.host = match field(&text, "host") {
+        // .env's SBM_HOST outranks config.toml for the address the monitor
+        // binds, so that is the one the panel shows and edits.
+        let env_host = field(&text, "env_host");
+        self.env_host = !env_host.is_empty();
+        self.host = match if self.env_host {
+            env_host
+        } else {
+            field(&text, "host")
+        } {
             "" => ALL,
             "localhost" => LOOPBACK,
             host => host,
@@ -419,8 +434,8 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
             if !matches!(host, ALL | LOOPBACK) {
                 return Err(Error::InvalidArgument("host".into()));
             }
+            status.load_config(false)?;
             if host == ALL {
-                status.load_config(false)?;
                 let serve = status.serve(false);
                 // An unreadable mapping is not evidence of one.
                 if matches!(serve, Serve::Monitor { .. } | Serve::Other) {
@@ -428,7 +443,12 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
                         .toast(UiTone::Warning, t.close_serve_first()));
                 }
             }
-            edit_config(&status, |text| set_host(text, host))?;
+            if status.env_host {
+                let stdin = format!("{}\n{host}\n", env_path(&status));
+                exec(SET_ENV_HOST, Some(&stdin), needs_root(&status.target))?;
+            } else {
+                edit_config(&status, |text| set_host(text, host))?;
+            }
             edited(&mut status, t)
         }
         "serve_on" | "serve_off" => {
