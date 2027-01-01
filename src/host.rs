@@ -515,8 +515,14 @@ impl bindings::exports::sbm::app::ui::Guest for Plugin {
         let t = t();
         let mut status = detect()?;
         status.load_config(true)?;
-        serde_json::to_string(&build_card(&t, &status.mode, status.running, status.port))
-            .map_err(|e| Error::Internal(e.to_string()))
+        serde_json::to_string(&build_card(
+            &t,
+            &status.mode,
+            status.running,
+            &status.host,
+            status.port,
+        ))
+        .map_err(|e| Error::Internal(e.to_string()))
     }
 }
 

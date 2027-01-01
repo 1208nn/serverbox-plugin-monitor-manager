@@ -268,7 +268,7 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         ))
 }
 
-pub(crate) fn build_card(t: &L10n, mode: &str, running: bool, port: u16) -> UiNode {
+pub(crate) fn build_card(t: &L10n, mode: &str, running: bool, host: &str, port: u16) -> UiNode {
     if mode == "none" {
         return UiNode::hidden();
     }
@@ -279,7 +279,7 @@ pub(crate) fn build_card(t: &L10n, mode: &str, running: bool, port: u16) -> UiNo
     };
     UiNode::card(
         Some(t.title()),
-        vec![UiNode::text(format!("{state} · :{port}")).build()],
+        vec![UiNode::text(format!("{state} · {host}:{port}")).build()],
     )
 }
 
@@ -324,12 +324,13 @@ mod tests {
     }
 
     #[test]
-    fn card_reports_state_without_a_host() {
+    fn card_reports_state_and_address() {
         let t = L10n(Lang::En);
-        assert_eq!(build_card(&t, "none", false, 3770), UiNode::hidden());
-        assert!(matches!(
-            build_card(&t, "user", true, 3770),
-            UiNode::Card { .. }
-        ));
+        assert_eq!(
+            build_card(&t, "none", false, LOOPBACK, 3770),
+            UiNode::hidden()
+        );
+        let json = serde_json::to_string(&build_card(&t, "user", true, LOOPBACK, 3770)).unwrap();
+        assert!(json.contains(&format!("{} · 127.0.0.1:3770", t.common().running())));
     }
 }
