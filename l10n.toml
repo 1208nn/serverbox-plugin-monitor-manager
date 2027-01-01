@@ -1,25 +1,6 @@
 # Localization catalog for `shy.monitor_manager`.
 # Loaded at compile time by `sbm_plugin_sdk::define_l10n!("l10n.toml")`.
 
-[title]
-en = "Monitor Manager"
-zh = "Monitor 管理器"
-zh-TW = "Monitor 管理器"
-az = "Monitor Meneceri"
-de = "Monitor-Manager"
-es = "Gestor de Monitor"
-fa = "مدیر Monitor"
-fr = "Gestionnaire de Monitor"
-id = "Manajer Monitor"
-it = "Gestore Monitor"
-ja = "Monitor マネージャー"
-ko = "Monitor 관리자"
-nl = "Monitor-beheerder"
-pt = "Gerenciador do Monitor"
-ru = "Менеджер Monitor"
-tr = "Monitor Yöneticisi"
-uk = "Менеджер Monitor"
-
 [uninstall]
 en = "Uninstall"
 zh = "卸载"

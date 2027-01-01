@@ -513,7 +513,7 @@ impl bindings::exports::sbm::app::ui::Guest for Plugin {
     fn card() -> Result<String, Error> {
         let mut status = detect()?;
         status.load_config(true)?;
-        let card = build_card(
+        let card = build_summary(
             &t(),
             &status.mode,
             status.running,
