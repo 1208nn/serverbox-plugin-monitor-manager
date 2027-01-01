@@ -10,8 +10,11 @@ server, including Tailscale HTTPS serving and plaintext-HTTP access.
   upgrade and uninstall operations stream through `jobs`.
 - **Localized.** All 17 ServerBox locales live in `l10n.toml` and are loaded
   at compile time with `define_l10n!`.
-- **Safe config edits.** `config.toml` is edited in place for
-  `[remote_access] allow_insecure` and keeps every other byte unchanged.
+- **Config edits.** Changing `[server] host` or `[remote_access] allow_insecure`
+  updates just that setting and restarts Monitor. Serve is managed separately.
+- **Tailscale HTTPS.** The panel checks the HTTPS mapping, local backend listener
+  and tailnet listeners on the Monitor port. A single bound family is shown as
+  IPv4 or IPv6. This checks sockets, not the TLS handshake.
 
 ## Layout
 
@@ -23,7 +26,8 @@ wit/plugin.wit     imports host/shell/root/job/store, exports sbm:app/ui + jobs
 src/lib.rs         entry module
 src/ui.rs          declarative UI, sheets, card
 src/host.rs        action handlers, jobs, store (wasm32 only)
-src/config.rs      pure config.toml and Tailscale helpers, tested
+src/config.rs      config.toml edits and initial password parsing
+src/serve.rs       Tailscale mapping and listener checks
 src/scripts.rs     shell scripts used by the host layer
 ```
 

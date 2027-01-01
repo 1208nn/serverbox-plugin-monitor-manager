@@ -18,21 +18,19 @@ resolve() {
        unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/server_box_monitor.service" ;;
   esac
 }
-installed_for() {
-  case "$mode" in
-    openrc) [ -f /etc/init.d/server-box-monitor ] ;;
-    *) [ -n "${unit:-}" ] && [ -f "${unit:-}" ] ;;
-  esac
-}
-for t in "${TARGET:-}" "" system openrc; do resolve "$t"; installed_for && break; done
-installed_for || mode=none
-if [ -n "${unit:-}" ] && [ -f "$unit" ]; then
+for t in "${TARGET:-user}" user system openrc; do
+  resolve "$t"
+  [ -f "$unit" ] && break
+done
+if [ -f "$unit" ]; then
   if [ "$mode" = openrc ]; then
     w=$(sed -n 's/^directory="\(.*\)"$/\1/p' "$unit" 2>/dev/null | head -n1); [ -n "$w" ] && dir=$w
     o=$(sed -n 's/^command_user="\(.*\)"$/\1/p' "$unit" 2>/dev/null | head -n1); [ -n "$o" ] && owner=$o
   else
     w=$(sed -n 's/^WorkingDirectory=//p' "$unit" 2>/dev/null | head -n1 | tr -d '\r"'); [ -n "$w" ] && dir=$w
   fi
+else
+  mode=none
 fi
 running=0
 case "$mode" in
@@ -45,6 +43,11 @@ case "$mode" in
   system) systemctl is-active --quiet server_box_monitor.service && running=1 ;;
   openrc) { rc-service server-box-monitor status || pgrep -u "$owner" -f server_box_monitor; } >/dev/null 2>&1 && running=1 ;;
 esac
+version=""
+if [ "$mode" != none ] && [ -x "$dir/server_box_monitor" ]; then
+  v=$("$dir/server_box_monitor" --version 2>/dev/null | head -n1)
+  case "$v" in *" "*) version=${v#* } ;; *) version=$v ;; esac
+fi
 tailscale=0
 command -v tailscale >/dev/null 2>&1 && tailscale=1
 init=none
@@ -52,20 +55,28 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then init
 elif command -v rc-update >/dev/null 2>&1 && command -v rc-service >/dev/null 2>&1 &&
      command -v openrc-run >/dev/null 2>&1; then init=openrc
 fi
-printf 'mode=%s\ntarget=%s\ndir=%s\nowner=%s\nrunning=%s\ntailscale=%s\ninit=%s\nme=%s\n' "$mode" "$target_out" "$dir" "$owner" "$running" "$tailscale" "$init" "$me"
+printf 'mode=%s\ntarget=%s\ndir=%s\nowner=%s\nrunning=%s\nversion=%s\ntailscale=%s\ninit=%s\nme=%s\n' "$mode" "$target_out" "$dir" "$owner" "$running" "$version" "$tailscale" "$init" "$me"
 "#;
 
-/// First stdin line is the config path; prints the two values the panel shows.
-/// Run as the owner of the file, which a poll cannot be.
-pub(crate) const READ_CONFIG: &str = r#"set -u
+/// Only return panel fields; config.toml can also contain secrets.
+pub(crate) const READ_CONFIG: &str = r#"set -eu
 IFS= read -r path
-port=3770; insecure=0
-if [ -f "$path" ]; then
-  p=$(sed -n 's/^port *= *//p' "$path" | head -n1 | tr -d ' \r')
-  [ -n "$p" ] && port=$p
-  awk '/^\[remote_access\]/{f=1;next} /^\[/{f=0} f && /^[[:space:]]*allow_insecure[[:space:]]*=[[:space:]]*true/{found=1} END{exit found?0:1}' "$path" && insecure=1
+[ -f "$path" ] || exit 0
+awk -F= '
+  { sub(/#.*/, ""); gsub(/[[:space:]]/, "") }
+  /^\[/ { section=$0; next }
+  section=="[server]" && ($1=="host" || $1=="port") {
+    gsub(/["\047]/, "", $2); print $1 "=" $2
+  }
+  section=="[remote_access]" && $1=="allow_insecure" { print "insecure=" $2 }
+' "$path"
+"#;
+
+pub(crate) const SERVE_STATUS: &str = r#"if ips=$(tailscale ip 2>/dev/null) && sockets=$(ss -Hltn "sport = :$port" 2>/dev/null); then
+  printf '%s\n%s\n' "$ips" "$sockets"
 fi
-printf 'port=%s\ninsecure=%s\n' "$port" "$insecure"
+printf '%s\n' '---'
+tailscale serve status --json
 "#;
 
 pub(crate) const USERS: &str = r#"set -u
@@ -82,7 +93,8 @@ if [ -f "$path" ]; then
   mode=$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path")
   cp -p "$path" "$path.serverbox.bak"
 fi
-t="$path.sbtmp.$$"
+t=$(mktemp "$path.sbtmp.XXXXXX")
+trap 'rm -f "$t"' EXIT
 cat > "$t"
 [ -n "$own" ] && chown "$own" "$t"
 chmod "$mode" "$t"

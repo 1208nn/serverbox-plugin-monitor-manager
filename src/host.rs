@@ -1,5 +1,5 @@
 use crate::l10n::L10n;
-use crate::{config::*, scripts::*, ui::*};
+use crate::{config::*, scripts::*, serve::Serve, ui::*};
 use bindings::sbm::app::{
     host, job, root, shell,
     types::{Error, Output},
@@ -24,7 +24,9 @@ struct Status {
     owner: String,
     running: bool,
     port: u16,
+    host: String,
     insecure: bool,
+    version: String,
     tailscale: bool,
     init: String,
     me: String,
@@ -84,65 +86,69 @@ fn exec(script: &str, stdin: Option<&str>, as_root: bool) -> Result<Output, Erro
     Ok(out)
 }
 
-fn detect() -> Status {
+fn detect() -> Result<Status, Error> {
     let script = format!("TARGET={}\n{DETECT}", shq(&stored("target")));
-    let parsed = shell::exec(&script, None)
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
-        .unwrap_or_default();
-    Status {
-        mode: field(&parsed, "mode").to_string(),
+    let out = exec(&script, None, false)?;
+    let parsed = String::from_utf8_lossy(&out.stdout);
+    let mode = field(&parsed, "mode");
+    if mode.is_empty() { return Err(Error::Unavailable("missing Monitor status".into())); }
+    Ok(Status {
+        mode: mode.to_string(),
         target: field(&parsed, "target").to_string(),
         dir: field(&parsed, "dir").to_string(),
         owner: field(&parsed, "owner").to_string(),
         running: field(&parsed, "running") == "1",
-        // Cached, because reading them needs the file owner: see `cache_config`.
-        port: stored("port").parse().unwrap_or(3770),
-        insecure: stored("insecure") == "1",
+        port: 3770,
+        host: ALL.into(),
+        insecure: false,
+        version: field(&parsed, "version").to_string(),
         tailscale: field(&parsed, "tailscale") == "1",
         init: field(&parsed, "init").to_string(),
         me: field(&parsed, "me").to_string(),
-    }
-}
-
-fn installed_status() -> Option<Status> {
-    let status = detect();
-    (status.mode != "none").then_some(status)
-}
-
-/// Reads port, plaintext-HTTP and Tailscale state as the file owner and
-/// keeps them in the store; the 5s poll repeats them from there.
-fn cache_config() -> Status {
-    let mut status = detect();
-    if status.mode == "none" {
-        return status;
-    }
-    let stdin = format!("{}\n", config_path(&status));
-    if let Ok(out) = exec(READ_CONFIG, Some(&stdin), needs_root(&status.target)) {
-        let text = String::from_utf8_lossy(&out.stdout);
-        status.port = field(&text, "port").parse().unwrap_or(3770);
-        status.insecure = field(&text, "insecure") == "1";
-        put("port", &status.port.to_string());
-        put("insecure", if status.insecure { "1" } else { "0" });
-    }
-    let serve = status.tailscale && served(status.port);
-    put("serve", if serve { "1" } else { "0" });
-    status
-}
-
-fn served(port: u16) -> bool {
-    let script = "tailscale serve status --json";
-    let out = match shell::exec(script, None) {
-        Ok(out) if out.status == 0 => Ok(out),
-        _ => exec(script, None, true),
-    };
-    out.is_ok_and(|out| {
-        serves_port(&String::from_utf8_lossy(&out.stdout), port)
     })
+}
+
+impl Status {
+    // Polls cannot prompt for sudo. Cache only the three panel fields.
+    fn load_config(&mut self, poll: bool) -> Result<(), Error> {
+        if self.mode == "none" { return Ok(()); }
+        let key = format!("config:{}", self.target);
+        let text = if poll {
+            stored(&key)
+        } else {
+            let path = format!("{}\n", config_path(self));
+            let out = exec(READ_CONFIG, Some(&path), needs_root(&self.target))?;
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            put(&key, &text);
+            text
+        };
+        self.port = field(&text, "port").parse().unwrap_or(3770);
+        self.host = match field(&text, "host") {
+            "" => ALL,
+            "localhost" => LOOPBACK,
+            host => host,
+        }.to_string();
+        self.insecure = field(&text, "insecure") == "true";
+        Ok(())
+    }
+
+    fn serve(&self, poll: bool) -> Serve {
+        if !self.tailscale || self.mode == "none" { return Serve::Off; }
+        let script = format!("port={}\n{SERVE_STATUS}", self.port);
+        let out = match exec(&script, None, false) {
+            Err(_) if !poll => exec(&script, None, true),
+            result => result,
+        };
+        match out {
+            Ok(out) => Serve::parse(&String::from_utf8_lossy(&out.stdout), self.port, self.running),
+            Err(_) => Serve::Unknown,
+        }
+    }
 }
 
 fn mode_label(t: &L10n, mode: &str, target: &str) -> String {
     match mode {
+        "none" => t.not_installed().into(),
         "system" => t.mode_system().into(),
         "openrc" => t.mode_openrc().into(),
         "user" => match target.strip_prefix("user:") {
@@ -153,98 +159,58 @@ fn mode_label(t: &L10n, mode: &str, target: &str) -> String {
     }
 }
 
-fn refresh_result(t: &L10n, status: &Status) -> UiActionResult {
-    let serve = status.tailscale && stored("serve") == "1";
+fn refresh_result(t: &L10n, status: &Status, serve: &Serve) -> UiActionResult {
     let password = stored("initial");
-    UiActionResult::new()
+    serve_controls(t, &status.host, serve)
         .set("installed", status.mode != "none")
         .set("modeLabel", mode_label(t, &status.mode, &status.target))
+        .set("version", if status.version.is_empty() {
+            t.common().unknown().to_string()
+        } else {
+            status.version.clone()
+        })
         .set("stateLabel", if status.running { t.common().running() } else { t.common().stopped() })
         .set("port", status.port.to_string())
         .set("insecure", status.insecure)
         .set("tailscale", status.tailscale)
-        .set("serve", serve)
-        .set(
-            "serveLabel",
-            if serve { t.common().enabled() } else { t.serve_disabled() },
-        )
         .set("hasInitial", !password.is_empty())
         .set("initialPassword", password)
 }
 
-fn sync(t: &L10n) -> Result<UiActionResult, Error> {
-    Ok(refresh_result(t, &cache_config()))
+fn edit_config(status: &Status, edit: impl FnOnce(&str) -> String) -> Result<(), Error> {
+    let as_root = needs_root(&status.target);
+    let path = config_path(status);
+    let out = exec(&format!("cat {}", shq(&path)), None, as_root)?;
+    let text = String::from_utf8(out.stdout).map_err(|e| Error::Internal(e.to_string()))?;
+    let new = edit(&text);
+    if new == text {
+        return Ok(());
+    }
+    exec(WRITE_CONFIG, Some(&format!("{path}\n{new}")), as_root)?;
+    restart(status)
 }
 
-fn refresh(t: &L10n) -> Result<UiActionResult, Error> {
-    Ok(refresh_result(t, &detect()))
-}
-
-fn restart(target: &str) -> Result<(), Error> {
+fn restart(status: &Status) -> Result<(), Error> {
+    let target = status.target.as_str();
     let script = match target {
-        "system" => RESTART_SYSTEM,
-        "openrc" => RESTART_OPENRC,
-        "user" => RESTART_USER,
+        "system" => RESTART_SYSTEM.to_string(),
+        "openrc" => RESTART_OPENRC.to_string(),
+        "user" => RESTART_USER.to_string(),
         other => {
-            let user = shq(other.trim_start_matches("user:"));
-            return exec(
-                &format!(
-                    "set -eu\nuid=$(id -u {user})\nrunuser -u {user} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart server_box_monitor.service\n"
-                ),
-                None,
-                true,
+            let user = other.trim_start_matches("user:");
+            if !valid_user(user) {
+                return Err(Error::FailedPrecondition("invalid user".into()));
+            }
+            let q = shq(user);
+            format!(
+                "uid=$(id -u {q})\nrunuser -u {q} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart server_box_monitor.service"
             )
-            .map(|_| ());
         }
     };
-    exec(script, None, needs_root(target)).map(|_| ())
+    exec(&script, None, needs_root(target)).map(|_| ())
 }
 
-/// `tailscale serve` on the monitor port; needs root, so the host asks for
-/// sudo when it is not cached.
-fn set_serve(port: u16, on: bool) -> Result<(), Error> {
-    let script = if on {
-        format!("tailscale serve --bg --https={port} http://127.0.0.1:{port}")
-    } else {
-        format!("tailscale serve --https={port} off")
-    };
-    exec(&script, None, true).map(|_| ())
-}
-
-/// `https://<machine>.<tailnet>.ts.net:<port>/`, as `tailscale serve` publishes it.
-fn serve_url(port: u16) -> Result<Option<String>, Error> {
-    let out = exec("tailscale status --json", None, true)?;
-    let status: Value =
-        serde_json::from_slice(&out.stdout).map_err(|e| Error::Internal(e.to_string()))?;
-    let name = status["Self"]["DNSName"]
-        .as_str()
-        .unwrap_or_default()
-        .trim_end_matches('.');
-    Ok((!name.is_empty()).then(|| format!("https://{name}:{port}/")))
-}
-
-fn toggle_insecure(t: &L10n) -> Result<UiActionResult, Error> {
-    let Some(status) = installed_status() else {
-        return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
-    };
-    let as_root = needs_root(&status.target);
-    let path = config_path(&status);
-    let current = exec(&format!("cat {}", shq(&path)), None, as_root)?;
-    let text = String::from_utf8_lossy(&current.stdout).to_string();
-    let target_value = !insecure_enabled(&text);
-    let new = format!("{path}\n{}", set_insecure(&text, target_value));
-    exec(WRITE_CONFIG, Some(&new), as_root)?;
-    put("insecure", if target_value { "1" } else { "0" });
-    restart(&status.target)?;
-    Ok(UiActionResult::new()
-        .set("insecure", target_value)
-        .toast(UiTone::Success, t.done()))
-}
-
-fn reset_password(args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
-    let Some(status) = installed_status() else {
-        return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
-    };
+fn reset_password(status: &Status, args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
     let password = Payload(args).str("draftPassword");
     if password.is_empty() {
         return Ok(UiActionResult::new().toast(UiTone::Danger, t.empty_password()));
@@ -358,12 +324,9 @@ fn install_script(kind: &str, target: &str, status: &Status) -> (String, bool) {
     )
 }
 
-fn capture_initial(target: &str) {
-    let Some(dir) = app_dir() else {
-        return;
-    };
-    let stdin = format!("{dir}\n");
-    let Ok(out) = exec(TAKE_CREDENTIALS, Some(&stdin), needs_root(target)) else {
+fn capture_initial(status: &Status) {
+    let stdin = format!("{}\n", status.dir);
+    let Ok(out) = exec(TAKE_CREDENTIALS, Some(&stdin), needs_root(&status.target)) else {
         return;
     };
     if let Some(password) = parse_initial(&String::from_utf8_lossy(&out.stdout)) {
@@ -372,9 +335,11 @@ fn capture_initial(target: &str) {
 }
 
 fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Error> {
-    let (script, as_root) = install_script(kind, target, &detect());
-    // Detection keys on the unit, which the uninstaller deletes.
-    let purge_dir = if kind == "uninstall" && purge { app_dir() } else { None };
+    let status = detect()?;
+    if kind != "install" && (status.mode == "none" || target != status.target) {
+        return Err(Error::FailedPrecondition(t.not_installed().into()));
+    }
+    let (script, as_root) = install_script(kind, target, &status);
     let code = if as_root {
         job::run_root(&script)
     } else {
@@ -386,25 +351,25 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
     match kind {
         "install" => {
             put("target", target);
-            capture_initial(target);
-            cache_config();
+            let mut installed = detect()?;
+            if installed.mode != "none" {
+                capture_initial(&installed);
+                installed.load_config(false)?;
+            }
         }
         // The installer asks on a TTY before deleting the data directory and
         // keeps it when run from a job, so the removal happens here.
         "uninstall" => {
-            if let Some(dir) = purge_dir {
-                let _ = exec(&format!("rm -rf {}", shq(&dir)), None, as_root);
-            }
             put("target", "");
-            put("serve", "0");
+            let _ = kv::bucket("state").delete("initial");
+            let _ = kv::bucket("state").delete(&format!("config:{target}"));
+            if purge {
+                exec(&format!("rm -rf -- {}", shq(&status.dir)), None, as_root)?;
+            }
         }
         _ => {}
     }
     Ok(format!("{kind}: {}", t.done()))
-}
-
-fn app_dir() -> Option<String> {
-    installed_status().map(|status| status.dir)
 }
 
 fn start_job(target: &str, kind: &str, purge: bool, t: &L10n) -> UiActionResult {
@@ -422,12 +387,65 @@ fn start_job(target: &str, kind: &str, purge: bool, t: &L10n) -> UiActionResult 
         .run_job(kind, Some(args), Some(title.to_string()))
 }
 
+fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
+    let mut status = detect()?;
+    if status.mode == "none" && !matches!(action, "sync" | "refresh") {
+        return Ok(refresh_result(t, &status, &Serve::Off).toast(UiTone::Warning, t.not_installed()));
+    }
+    match action {
+        "sync" | "refresh" => {
+            let poll = action == "refresh";
+            status.load_config(poll)?;
+            return Ok(refresh_result(t, &status, &status.serve(poll)));
+        }
+        "start_uninstall" => return Ok(start_job(&status.target, "uninstall", Payload(args).bool("purge"), t)),
+        "upgrade" => return Ok(start_job(&status.target, "upgrade", false, t)),
+        "reset_password" => return reset_password(&status, args, t),
+        "restart" => {
+            restart(&status)?;
+            return Ok(UiActionResult::new().toast(UiTone::Success, t.done()));
+        }
+        "set_insecure" => {
+            let on = args["insecure"].as_bool().ok_or_else(|| Error::InvalidArgument("insecure".into()))?;
+            edit_config(&status, |text| set_insecure(text, on))?;
+        }
+        "set_host" => {
+            let host = Payload(args).str("host");
+            if !matches!(host, ALL | LOOPBACK) {
+                return Err(Error::InvalidArgument("host".into()));
+            }
+            if host == ALL {
+                status.load_config(false)?;
+                let serve = status.serve(false);
+                if serve != Serve::Off {
+                    return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.listen_hint()));
+                }
+            }
+            edit_config(&status, |text| set_host(text, host))?;
+        }
+        "serve_on" | "serve_off" => {
+            status.load_config(false)?;
+            let port = status.port;
+            let serve = status.serve(false);
+            let script = match (action, &serve) {
+                ("serve_on", Serve::Off) if status.host == LOOPBACK && status.tailscale =>
+                    format!("tailscale serve --bg --https={port} http://{LOOPBACK}:{port}"),
+                ("serve_off", Serve::Monitor { .. }) => format!("tailscale serve --https={port} off"),
+                _ => return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.common().failed())),
+            };
+            exec(&script, None, true)?;
+            return Ok(refresh_result(t, &status, &status.serve(false)).close_sheet().toast(UiTone::Success, t.done()));
+        }
+        _ => return Ok(UiActionResult::new()),
+    }
+    status.load_config(false)?;
+    Ok(refresh_result(t, &status, &status.serve(false)).toast(UiTone::Success, t.done()))
+}
+
 fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
     let t = t();
     let args: Value = serde_json::from_str(payload).unwrap_or_default();
     match action_id {
-        "refresh" => refresh(&t),
-        "sync" => sync(&t),
         "install_picker" => Ok(UiActionResult::new()
             .set("userRows", json!(user_rows(&t)))
             .open_sheet("install_mode")),
@@ -439,44 +457,6 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
             Ok(start_job(&target, "install", false, &t))
         }
         "install_system" => Ok(start_job("system", "install", false, &t)),
-        "start_uninstall" => {
-            let status = detect();
-            let purge = Payload(&args).bool("purge");
-            Ok(start_job(&status.target, "uninstall", purge, &t))
-        }
-        "upgrade" => Ok(start_job(&detect().target, "upgrade", false, &t)),
-        "restart" => {
-            restart(&detect().target)?;
-            Ok(UiActionResult::new().toast(UiTone::Success, t.done()))
-        }
-        "copy_serve_url" => {
-            let status = cache_config();
-            if status.mode == "none" {
-                return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
-            }
-            Ok(match serve_url(status.port)? {
-                Some(url) => UiActionResult::new().copy(url).toast(UiTone::Info, t.copied()),
-                None => UiActionResult::new().toast(UiTone::Danger, t.common().failed()),
-            })
-        }
-        "toggle_insecure" => toggle_insecure(&t),
-        "serve_on" | "serve_off" => {
-            let status = cache_config();
-            if status.mode == "none" {
-                return Ok(UiActionResult::new().toast(UiTone::Warning, t.not_installed()));
-            }
-            let on = action_id == "serve_on";
-            set_serve(status.port, on)?;
-            put("serve", if on { "1" } else { "0" });
-            Ok(UiActionResult::new()
-                .set("serve", on)
-                .set(
-                    "serveLabel",
-                    if on { t.common().enabled() } else { t.serve_disabled() },
-                )
-                .close_sheet()
-                .toast(UiTone::Success, t.done()))
-        }
         "generate_password" => {
             let out = exec(RANDOM_PASSWORD, None, false)?;
             let pw = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -484,14 +464,13 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
                 .set("draftPassword", pw)
                 .toast(UiTone::Info, t.generate()))
         }
-        "reset_password" => reset_password(&args, &t),
         "dismiss_initial" => {
             let _ = kv::bucket("state").delete("initial");
             Ok(UiActionResult::new()
                 .set("hasInitial", false)
                 .set("initialPassword", ""))
         }
-        _ => Ok(UiActionResult::new()),
+        _ => manage(action_id, &args, &t),
     }
 }
 
@@ -512,7 +491,8 @@ impl bindings::exports::sbm::app::ui::Guest for Plugin {
 
     fn card() -> Result<String, Error> {
         let t = t();
-        let status = detect();
+        let mut status = detect()?;
+        status.load_config(true)?;
         serde_json::to_string(&build_card(&t, &status.mode, status.running, status.port))
             .map_err(|e| Error::Internal(e.to_string()))
     }
