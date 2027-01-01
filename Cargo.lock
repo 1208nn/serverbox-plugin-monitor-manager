@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "shy-monitor-manager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sbm_plugin_sdk",
  "serde_json",
