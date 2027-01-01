@@ -268,8 +268,7 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         ))
 }
 
-/// App's summary of a host: the app draws the icon, title and chevron, so this
-/// is just the state chip and the address it binds.
+/// Host-page summary: the app draws the icon, title and chevron around it.
 pub(crate) fn build_summary(t: &L10n, mode: &str, running: bool, host: &str, port: u16) -> UiNode {
     if mode == "none" {
         return UiNode::hidden();

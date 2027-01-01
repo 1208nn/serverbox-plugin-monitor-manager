@@ -5,9 +5,8 @@
 /// shortcut: that account's XDG_DATA_HOME is not honoured.
 pub(crate) const DETECT: &str = include_str!("detect.sh");
 
-/// Only return panel fields; config.toml can also contain secrets. `.env`
-/// outranks config.toml for the listen address (`SBM_HOST`), so it is read
-/// here too and the panel shows what the monitor actually binds.
+/// Only the panel's fields, never the whole config: it holds secrets. `.env`
+/// outranks it for `SBM_HOST`, so that file is read too.
 pub(crate) const READ_CONFIG: &str = r#"set -eu
 IFS= read -r path
 [ -f "$path" ] || exit 0

@@ -130,8 +130,6 @@ impl Status {
             text
         };
         self.port = field(&text, "port").parse().unwrap_or(3770);
-        // .env's SBM_HOST outranks config.toml for the address the monitor
-        // binds, so that is the one the panel shows and edits.
         let mut host = field(&text, "env_host");
         self.env_host = !host.is_empty();
         if !self.env_host {
