@@ -48,6 +48,8 @@ if [ "$mode" != none ] && [ -x "$dir/server_box_monitor" ]; then
   v=$("$dir/server_box_monitor" --version 2>/dev/null | head -n1)
   case "$v" in *" "*) version=${v#* } ;; *) version=$v ;; esac
 fi
+initial=0
+if [ "$mode" != none ] && [ -f "$dir/initial-admin-credentials.txt" ]; then initial=1; fi
 tailscale=0
 command -v tailscale >/dev/null 2>&1 && tailscale=1
 init=none
@@ -55,7 +57,7 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then init
 elif command -v rc-update >/dev/null 2>&1 && command -v rc-service >/dev/null 2>&1 &&
      command -v openrc-run >/dev/null 2>&1; then init=openrc
 fi
-printf 'mode=%s\ntarget=%s\ndir=%s\nowner=%s\nrunning=%s\nversion=%s\ntailscale=%s\ninit=%s\nme=%s\n' "$mode" "$target_out" "$dir" "$owner" "$running" "$version" "$tailscale" "$init" "$me"
+printf 'mode=%s\ntarget=%s\ndir=%s\nowner=%s\nrunning=%s\nversion=%s\ntailscale=%s\ninit=%s\nme=%s\ninitial=%s\n' "$mode" "$target_out" "$dir" "$owner" "$running" "$version" "$tailscale" "$init" "$me" "$initial"
 "#;
 
 /// Only return panel fields; config.toml can also contain secrets.
@@ -103,7 +105,7 @@ printf 'OK\n'
 "#;
 
 /// First stdin line is the app directory; prints the initial admin credentials
-/// once and deletes the file.
+/// and deletes the file, so nothing is left on disk after the one read.
 pub(crate) const TAKE_CREDENTIALS: &str = r#"set -u
 IFS= read -r dir
 f="$dir/initial-admin-credentials.txt"

@@ -14,6 +14,11 @@ fn rbtn(id: &str, label: &str, icon: &str) -> UiNode {
 fn sbtn(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
     btn(id, label, icon, UiActionSpec::open_sheet(sheet))
 }
+/// A settings entry that opens its sheet.
+fn entry(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
+    UiNode::list_tile(label).leading_icon(icon).action_id(id)
+        .action(UiActionSpec::open_sheet(sheet)).build()
+}
 fn when(key: &str, children: Vec<UiNode>) -> UiNode {
     UiNode::cond(key).truthy(true).then(children).build()
 }
@@ -43,7 +48,6 @@ pub(crate) fn serve_controls(t: &L10n, host: &str, serve: &Serve) -> UiActionRes
         .set("serveUrl", url)
         .set("serveLabel", label)
         .set("serveBlocked", host != LOOPBACK || *serve != Serve::Off)
-        .set("listenLocked", host == LOOPBACK && *serve != Serve::Off)
 }
 
 pub(crate) fn build_spec(lang: Lang) -> UiSpec {
@@ -72,30 +76,22 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         UiNode::row(8.0, vec![
             rbtn("restart", t.restart(), "power"),
             rbtn("upgrade", t.upgrade(), "refresh"),
+            sbtn("password", t.password(), "key", "password"),
             UiNode::button("uninstall", t.uninstall()).destructive(true).icon("delete")
                 .action(UiActionSpec::open_sheet("uninstall")).build(),
         ]),
         UiNode::switch("allow_http", t.allow_http())
-            .subtitle(t.allow_http_hint()).bind("insecure")
+            .bind("insecure")
             .action(UiActionSpec::remote("set_insecure").with_send_keys(["insecure"])).build(),
-        when("tailscale", vec![
-            UiNode::kv_bound(t.serve(), "serveLabel", false),
-            sbtn("serve", t.serve(), "network", "tailscale"),
-        ]),
-        UiNode::cond("listenLocked").truthy(true)
-            .then(vec![UiNode::kv_bound(t.listen(), "host", true)])
-            .otherwise(vec![
-                UiNode::select("listen", vec![
-                    UiOption::new(ALL, ALL),
-                    UiOption::new(LOOPBACK, LOOPBACK),
-                ])
-                .label(t.listen())
-                .bind("host")
-                .action(UiActionSpec::remote("set_host").with_send_keys(["host"]))
-                .build(),
-                UiNode::text(t.listen_hint()).build(),
-            ]).build(),
-        sbtn("password", t.password(), "key", "password"),
+        UiNode::select("listen", vec![
+            UiOption::new(ALL, ALL),
+            UiOption::new(LOOPBACK, LOOPBACK),
+        ])
+        .label(t.listen())
+        .bind("host")
+        .action(UiActionSpec::remote("set_host").with_send_keys(["host"]))
+        .build(),
+        when("tailscale", vec![entry("serve", t.serve(), "network", "tailscale")]),
     ]).otherwise(vec![
         UiNode::button("install", t.common().install()).primary(true).icon("add")
             .action(UiActionSpec::remote("install_picker")).build(),
@@ -108,7 +104,6 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         .state("stateLabel", json!(t.common().stopped()))
         .state("port", json!("3770"))
         .state("host", json!(ALL))
-        .state("listenLocked", json!(false))
         .state("insecure", json!(false))
         .state("tailscale", json!(false))
         .state("serve", json!(false))
@@ -117,15 +112,17 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         .state("serveLabel", json!(t.serve_disabled()))
         .state("hasInitial", json!(false))
         .state("initialPassword", json!(""))
+        .state("systemRows", json!([]))
         .state("userRows", json!([]))
         .state("draftPassword", json!(""))
         .state("purge", json!(false))
         .sheet("install_mode", sheet(t.common().install(), 8.0, vec![
-            UiNode::text(t.install_hint()).build(),
+            UiNode::item_list("install_system", "systemRows", "id", "title")
+                .row_action(UiActionSpec::remote("install_for_user").with_from_row("user", "name"))
+                .build(),
             UiNode::item_list("install_users", "userRows", "id", "title")
                 .row_action(UiActionSpec::remote("install_for_user").with_from_row("user", "name"))
                 .build(),
-            rbtn("install_system", t.install_system(), "settings_applications"),
         ]))
         .sheet("password", sheet(t.password(), 10.0, vec![
             UiNode::text(t.password_hint()).build(),
@@ -134,10 +131,11 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
             rbtn("generate_password", t.generate(), "refresh"),
         ]).submit(t.common().save(), UiActionSpec::remote("reset_password").with_send_keys(["draftPassword"])))
         .sheet("tailscale", sheet(t.serve(), 8.0, vec![
-            UiNode::text(t.serve_hint()).build(),
-            UiNode::kv_bound(t.serve(), "serveLabel", false),
-            serve_toggle,
-            when("serve", vec![btn("copy_serve_url", t.copy_link(), "copy", UiActionSpec::copy("{{serveUrl}}"))]),
+            UiNode::kv_bound(t.common().state(), "serveLabel", false),
+            UiNode::row(8.0, vec![
+                serve_toggle,
+                when("serve", vec![btn("copy_serve_url", t.copy_link(), "copy", UiActionSpec::copy("{{serveUrl}}"))]),
+            ]),
         ]))
         .sheet("uninstall", sheet(t.uninstall(), 8.0, vec![
             UiNode::text(t.uninstall_hint()).build(),
@@ -182,8 +180,6 @@ mod tests {
         let serve = Serve::Monitor { url: "https://box.ts.net:3770/".into(), listeners: Listeners::Ipv6 };
         assert_eq!(controls(ALL, &Serve::Off)["serveBlocked"], true);
         assert_eq!(controls(LOOPBACK, &Serve::Off)["serveBlocked"], false);
-        assert_eq!(controls(LOOPBACK, &serve)["listenLocked"], true);
-        assert_eq!(controls(ALL, &serve)["listenLocked"], false);
         assert_eq!(controls(ALL, &serve)["serveLabel"], format!("{} (IPv6)", t.common().enabled()));
         assert_eq!(controls(LOOPBACK, &Serve::Other)["serve"], false);
         assert_eq!(controls(LOOPBACK, &Serve::Other)["serveBlocked"], true);

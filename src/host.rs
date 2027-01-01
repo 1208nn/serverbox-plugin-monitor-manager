@@ -30,6 +30,7 @@ struct Status {
     tailscale: bool,
     init: String,
     me: String,
+    initial: bool,
 }
 
 fn t() -> L10n {
@@ -87,6 +88,8 @@ fn exec(script: &str, stdin: Option<&str>, as_root: bool) -> Result<Output, Erro
 }
 
 fn detect() -> Result<Status, Error> {
+    // Leftover from versions that cached the installer password.
+    let _ = kv::bucket("state").delete("initial");
     let script = format!("TARGET={}\n{DETECT}", shq(&stored("target")));
     let out = exec(&script, None, false)?;
     let parsed = String::from_utf8_lossy(&out.stdout);
@@ -105,6 +108,7 @@ fn detect() -> Result<Status, Error> {
         tailscale: field(&parsed, "tailscale") == "1",
         init: field(&parsed, "init").to_string(),
         me: field(&parsed, "me").to_string(),
+        initial: field(&parsed, "initial") == "1",
     })
 }
 
@@ -160,7 +164,6 @@ fn mode_label(t: &L10n, mode: &str, target: &str) -> String {
 }
 
 fn refresh_result(t: &L10n, status: &Status, serve: &Serve) -> UiActionResult {
-    let password = stored("initial");
     serve_controls(t, &status.host, serve)
         .set("installed", status.mode != "none")
         .set("modeLabel", mode_label(t, &status.mode, &status.target))
@@ -173,8 +176,14 @@ fn refresh_result(t: &L10n, status: &Status, serve: &Serve) -> UiActionResult {
         .set("port", status.port.to_string())
         .set("insecure", status.insecure)
         .set("tailscale", status.tailscale)
-        .set("hasInitial", !password.is_empty())
-        .set("initialPassword", password)
+}
+
+fn take_initial(status: &Status) -> Option<String> {
+    if !status.initial { return None; }
+    let stdin = format!("{}\n", status.dir);
+    exec(TAKE_CREDENTIALS, Some(&stdin), needs_root(&status.target))
+        .ok()
+        .and_then(|out| parse_initial(&String::from_utf8_lossy(&out.stdout)))
 }
 
 fn edit_config(status: &Status, edit: impl FnOnce(&str) -> String) -> Result<(), Error> {
@@ -186,8 +195,7 @@ fn edit_config(status: &Status, edit: impl FnOnce(&str) -> String) -> Result<(),
     if new == text {
         return Ok(());
     }
-    exec(WRITE_CONFIG, Some(&format!("{path}\n{new}")), as_root)?;
-    restart(status)
+    exec(WRITE_CONFIG, Some(&format!("{path}\n{new}")), as_root).map(|_| ())
 }
 
 fn restart(status: &Status) -> Result<(), Error> {
@@ -273,6 +281,21 @@ fn user_rows(t: &L10n) -> Vec<Value> {
         .collect()
 }
 
+fn system_rows(t: &L10n) -> Vec<Value> {
+    vec![json!({ "id": "system", "name": "system", "title": t.install_system() })]
+}
+
+/// `uninstall` asks the terminal before deleting the data directory. A job has
+/// no terminal to answer, so give it none: it then keeps the directory, and
+/// the plugin removes it itself when asked to purge.
+fn installer_run(kind: &str, run: &str) -> String {
+    if kind == "uninstall" {
+        format!("if command -v setsid >/dev/null 2>&1; then setsid -w {run} </dev/null; else {run} </dev/null; fi")
+    } else {
+        run.to_string()
+    }
+}
+
 /// `(script, runs as root)` for the installer, in the requested target.
 fn install_script(kind: &str, target: &str, status: &Status) -> (String, bool) {
     let head = format!(
@@ -298,10 +321,9 @@ fn install_script(kind: &str, target: &str, status: &Status) -> (String, bool) {
         if !system && !owner.is_empty() {
             script.push_str(&format!("SUDO_USER={} ", shq(owner)));
         }
-        script.push_str(&format!(
-            "sh \"$tmp\" {kind} {}\n",
-            if system { "--system" } else { "--user" }
-        ));
+        let flag = if system { "--system" } else { "--user" };
+        script.push_str(&installer_run(kind, &format!("sh \"$tmp\" {kind} {flag}")));
+        script.push('\n');
         return (script, true);
     }
     if let Some(user) = user_target {
@@ -310,28 +332,19 @@ fn install_script(kind: &str, target: &str, status: &Status) -> (String, bool) {
                 "{head}home=$(awk -F: -v u={} '$1==u {{print $6; exit}}' /etc/passwd)\n\
                  [ -n \"$home\" ] || {{ echo 'unknown user' >&2; exit 2; }}\n\
                  chmod 644 \"$tmp\"\n\
-                 runuser -u {} -- env HOME=\"$home\" XDG_DATA_HOME= XDG_CONFIG_HOME= sh \"$tmp\" {kind} --user\n",
+                 {}\n",
                 shq(user),
-                shq(user)
+                installer_run(
+                    kind,
+                    &format!("runuser -u {} -- env HOME=\"$home\" XDG_DATA_HOME= XDG_CONFIG_HOME= sh \"$tmp\" {kind} --user", shq(user))
+                )
             ),
             true,
         );
     }
     let flag = if target == "system" { "--system" } else { "--user" };
-    (
-        format!("{head}sh \"$tmp\" {kind} {flag}\n"),
-        target == "system",
-    )
-}
-
-fn capture_initial(status: &Status) {
-    let stdin = format!("{}\n", status.dir);
-    let Ok(out) = exec(TAKE_CREDENTIALS, Some(&stdin), needs_root(&status.target)) else {
-        return;
-    };
-    if let Some(password) = parse_initial(&String::from_utf8_lossy(&out.stdout)) {
-        put("initial", &password);
-    }
+    let run = installer_run(kind, &format!("sh \"$tmp\" {kind} {flag}"));
+    (format!("{head}{run}\n"), target == "system")
 }
 
 fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Error> {
@@ -339,7 +352,12 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
     if kind != "install" && (status.mode == "none" || target != status.target) {
         return Err(Error::FailedPrecondition(t.not_installed().into()));
     }
-    let (script, as_root) = install_script(kind, target, &status);
+    let (mut script, as_root) = install_script(kind, target, &status);
+    if kind == "uninstall" && purge {
+        // After the installer: it keeps the data directory when it has no
+        // terminal to ask on, so the removal belongs here.
+        script.push_str(&format!("rm -rf -- {}\n", shq(&status.dir)));
+    }
     let code = if as_root {
         job::run_root(&script)
     } else {
@@ -353,19 +371,12 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
             put("target", target);
             let mut installed = detect()?;
             if installed.mode != "none" {
-                capture_initial(&installed);
                 installed.load_config(false)?;
             }
         }
-        // The installer asks on a TTY before deleting the data directory and
-        // keeps it when run from a job, so the removal happens here.
         "uninstall" => {
             put("target", "");
-            let _ = kv::bucket("state").delete("initial");
             let _ = kv::bucket("state").delete(&format!("config:{target}"));
-            if purge {
-                exec(&format!("rm -rf -- {}", shq(&status.dir)), None, as_root)?;
-            }
         }
         _ => {}
     }
@@ -384,6 +395,9 @@ fn start_job(target: &str, kind: &str, purge: bool, t: &L10n) -> UiActionResult 
     };
     UiActionResult::new()
         .close_sheet()
+        // Whatever the card held belongs to the install being replaced.
+        .set("hasInitial", false)
+        .set("initialPassword", "")
         .run_job(kind, Some(args), Some(title.to_string()))
 }
 
@@ -396,7 +410,12 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
         "sync" | "refresh" => {
             let poll = action == "refresh";
             status.load_config(poll)?;
-            return Ok(refresh_result(t, &status, &status.serve(poll)));
+            let result = refresh_result(t, &status, &status.serve(poll));
+            // Read and delete in one step; the file never outlives the read.
+            return Ok(match take_initial(&status) {
+                Some(password) => result.set("hasInitial", true).set("initialPassword", password),
+                None => result,
+            });
         }
         "start_uninstall" => return Ok(start_job(&status.target, "uninstall", Payload(args).bool("purge"), t)),
         "upgrade" => return Ok(start_job(&status.target, "upgrade", false, t)),
@@ -418,7 +437,7 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
                 status.load_config(false)?;
                 let serve = status.serve(false);
                 if serve != Serve::Off {
-                    return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.listen_hint()));
+                    return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.close_serve_first()));
                 }
             }
             edit_config(&status, |text| set_host(text, host))?;
@@ -439,7 +458,7 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
         _ => return Ok(UiActionResult::new()),
     }
     status.load_config(false)?;
-    Ok(refresh_result(t, &status, &status.serve(false)).toast(UiTone::Success, t.done()))
+    Ok(refresh_result(t, &status, &status.serve(false)).toast(UiTone::Info, t.restart_required()))
 }
 
 fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
@@ -447,16 +466,17 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
     let args: Value = serde_json::from_str(payload).unwrap_or_default();
     match action_id {
         "install_picker" => Ok(UiActionResult::new()
+            .set("systemRows", json!(system_rows(&t)))
             .set("userRows", json!(user_rows(&t)))
             .open_sheet("install_mode")),
         "install_for_user" => {
             let target = match Payload(&args).opt_str("user") {
+                Some("system") => "system".to_string(),
                 Some(user) if valid_user(user) => format!("user:{user}"),
                 _ => "user".to_string(),
             };
             Ok(start_job(&target, "install", false, &t))
         }
-        "install_system" => Ok(start_job("system", "install", false, &t)),
         "generate_password" => {
             let out = exec(RANDOM_PASSWORD, None, false)?;
             let pw = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -464,12 +484,9 @@ fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
                 .set("draftPassword", pw)
                 .toast(UiTone::Info, t.generate()))
         }
-        "dismiss_initial" => {
-            let _ = kv::bucket("state").delete("initial");
-            Ok(UiActionResult::new()
-                .set("hasInitial", false)
-                .set("initialPassword", ""))
-        }
+        "dismiss_initial" => Ok(UiActionResult::new()
+            .set("hasInitial", false)
+            .set("initialPassword", "")),
         _ => manage(action_id, &args, &t),
     }
 }
@@ -513,3 +530,13 @@ impl bindings::exports::shy::monitor_manager::jobs::Guest for Plugin {
 }
 
 bindings::export!(Plugin with_types_in bindings);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn uninstall_never_gets_a_terminal_to_wait_on() {
+        let run = super::installer_run("uninstall", "sh \"$tmp\" uninstall --system");
+        assert!(run.contains("setsid -w") && run.contains("</dev/null"), "{run}");
+        assert_eq!(super::installer_run("install", "sh x"), "sh x");
+    }
+}
