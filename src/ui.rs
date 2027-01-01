@@ -18,8 +18,11 @@ fn rbtn(id: &str, label: &str, icon: &str) -> UiNode {
 fn sbtn(id: &str, label: &str, icon: &str, sheet: &str) -> UiNode {
     btn(id, label, icon, UiActionSpec::open_sheet(sheet))
 }
+fn cond(key: &str, then: Vec<UiNode>, otherwise: Vec<UiNode>) -> UiNode {
+    UiNode::cond(key).truthy(true).then(then).otherwise(otherwise).build()
+}
 fn when(key: &str, children: Vec<UiNode>) -> UiNode {
-    UiNode::cond(key).truthy(true).then(children).build()
+    cond(key, children, Vec::new())
 }
 fn sheet(title: &str, spacing: f32, children: Vec<UiNode>) -> UiSheetSpec {
     UiSheetSpec::new(title, UiNode::column(spacing, children))
@@ -86,17 +89,17 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
             ],
         )],
     );
-    let serve_toggle = UiNode::cond("serve")
-        .truthy(true)
-        .then(vec![rbtn("serve_off", t.serve_off(), "stop")])
-        .otherwise(vec![
+    let serve_toggle = cond(
+        "serve",
+        vec![rbtn("serve_off", t.serve_off(), "stop")],
+        vec![
             UiNode::button("serve_on", t.common().enable())
                 .icon("shield")
                 .disabled_key("serveBlocked")
                 .action(UiActionSpec::remote("serve_on"))
                 .build(),
-        ])
-        .build();
+        ],
+    );
     let serve_entry = |tone: UiTone| {
         UiNode::banner(t.serve())
             .icon("network")
@@ -105,20 +108,18 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
             .action(UiActionSpec::open_sheet("tailscale"))
             .build()
     };
-    let serve_banner = UiNode::cond("serve")
-        .truthy(true)
-        .then(vec![serve_entry(UiTone::Success)])
-        .otherwise(vec![
-            UiNode::cond("serveWarn")
-                .truthy(true)
-                .then(vec![serve_entry(UiTone::Warning)])
-                .otherwise(vec![serve_entry(UiTone::Neutral)])
-                .build(),
-        ])
-        .build();
-    let actions = UiNode::cond("installed")
-        .truthy(true)
-        .then(vec![
+    let serve_banner = cond(
+        "serve",
+        vec![serve_entry(UiTone::Success)],
+        vec![cond(
+            "serveWarn",
+            vec![serve_entry(UiTone::Warning)],
+            vec![serve_entry(UiTone::Neutral)],
+        )],
+    );
+    let actions = cond(
+        "installed",
+        vec![
             UiNode::row(
                 8.0,
                 vec![
@@ -145,15 +146,15 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
             .action(UiActionSpec::remote("set_host").with_send_keys(["host"]))
             .build(),
             when("tailscale", vec![serve_banner]),
-        ])
-        .otherwise(vec![
+        ],
+        vec![
             UiNode::button("install", t.common().install())
                 .primary(true)
                 .icon("add")
                 .action(UiActionSpec::remote("install_picker"))
                 .build(),
-        ])
-        .build();
+        ],
+    );
 
     UiSpec::new(UiNode::column(12.0, vec![info, initial, actions]))
         .state("installed", json!(false))
