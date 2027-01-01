@@ -268,16 +268,24 @@ pub(crate) fn build_spec(lang: Lang) -> UiSpec {
         ))
 }
 
+/// App's summary of a host: the app draws the icon, title and chevron, so this
+/// is just the state chip and the address it binds.
 pub(crate) fn build_summary(t: &L10n, mode: &str, running: bool, host: &str, port: u16) -> UiNode {
     if mode == "none" {
         return UiNode::hidden();
     }
-    let state = if running {
-        t.common().running()
+    let (state, tone) = if running {
+        (t.common().running(), UiTone::Success)
     } else {
-        t.common().stopped()
+        (t.common().stopped(), UiTone::Danger)
     };
-    UiNode::text(format!("{state} · {host}:{port}")).build()
+    UiNode::column(
+        6.0,
+        vec![
+            UiNode::badge(state).tone(tone).build(),
+            UiNode::text(format!("{host}:{port}")).build(),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -325,7 +333,9 @@ mod tests {
         let t = L10n(Lang::En);
         let none = build_summary(&t, "none", false, LOOPBACK, 3770);
         assert_eq!(none, UiNode::hidden());
-        let json = serde_json::to_string(&build_summary(&t, "user", true, LOOPBACK, 3770)).unwrap();
-        assert!(json.contains(&format!("{} · 127.0.0.1:3770", t.common().running())));
+        let json = serde_json::to_value(build_summary(&t, "user", true, LOOPBACK, 3770)).unwrap();
+        let text = json.to_string();
+        assert!(text.contains(t.common().running()));
+        assert!(text.contains("127.0.0.1:3770"));
     }
 }
