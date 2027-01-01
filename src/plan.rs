@@ -84,6 +84,29 @@ pub(crate) fn install_script(kind: &str, target: &str, host: &Host) -> (String, 
     (format!("{head}{setup}{}\n", installer_run(kind, &run)), as_root)
 }
 
+pub(crate) const RESTART_USER: &str = r#"set -eu
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+systemctl --user restart --no-block server_box_monitor.service
+"#;
+pub(crate) const RESTART_SYSTEM: &str = "set -eu\nsystemctl restart --no-block server_box_monitor.service\n";
+pub(crate) const RESTART_OPENRC: &str = "set -eu\nrc-service server-box-monitor restart\n";
+
+/// `(script, runs as root)` for restarting the installed unit. The command
+/// returns once the job is queued, so the button never waits on the service.
+pub(crate) fn restart_script(target: &str) -> (String, bool) {
+    match target {
+        "system" => (RESTART_SYSTEM.into(), true),
+        "openrc" => (RESTART_OPENRC.into(), true),
+        "user" => (RESTART_USER.into(), false),
+        user => {
+            let q = shq(user.trim_start_matches("user:"));
+            (format!(
+                "uid=$(id -u {q})\nrunuser -u {q} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart --no-block server_box_monitor.service\n"
+            ), true)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +158,16 @@ mod tests {
             assert!(script.contains(want), "{target}: {script}");
             assert!(!script.contains(unwanted), "{target}: {script}");
         }
+    }
+
+    #[test]
+    fn restart_queues_the_job_and_asks_for_root_only_outside_the_login_account() {
+        for target in ["user", "system", "openrc", "user:alice"] {
+            let (script, as_root) = restart_script(target);
+            assert_eq!(as_root, target != "user", "{target}: {script}");
+            assert_eq!(script.contains("--no-block"), target != "openrc", "{target}: {script}");
+        }
+        assert!(restart_script("user:alice").0.contains("runuser -u 'alice'"));
     }
 
     #[test]

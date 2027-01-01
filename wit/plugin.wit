@@ -7,6 +7,7 @@ interface jobs {
   install: func(mode: string) -> result<string, error>;
   uninstall: func(mode: string, purge: bool) -> result<string, error>;
   upgrade: func(mode: string) -> result<string, error>;
+  restart: func(mode: string) -> result<string, error>;
 }
 
 world plugin {

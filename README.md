@@ -6,8 +6,9 @@ server, including Tailscale HTTPS serving and plaintext-HTTP access.
 ## Design
 
 - **Least privilege.** The login account is managed with `process`; system
-  targets and other accounts go through `root` (sudo-confirmed). Long install,
-  upgrade and uninstall operations stream through `jobs`.
+  targets and other accounts go through `root` (sudo-confirmed). Install,
+  upgrade, uninstall and restart run as `sbm:app/jobs`, so their output streams
+  and no button waits on the service.
 - **A target's unit is not trusted.** The paths and binary of another account
   come from /etc/passwd and the installer's own conventions, never from that
   account's writable unit; only a binary owned by root or the login account is
@@ -33,6 +34,7 @@ src/plan.rs        which installer invocation a target gets (host-testable)
 src/config.rs      config.toml edits and initial password parsing
 src/serve.rs       Tailscale serve mapping
 src/scripts.rs     shell scripts used by the host layer
+src/detect.sh      the status probe DETECT embeds
 ```
 
 ## Build

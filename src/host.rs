@@ -259,7 +259,10 @@ fn run_job(kind: &str, target: &str, purge: bool, t: &L10n) -> Result<String, Er
         return Err(Error::FailedPrecondition(t.not_installed().into()));
     }
     let plan_host = Host { init: &status.init, me: &status.me, dir: &status.dir, owner: &status.owner };
-    let (mut script, as_root) = install_script(kind, target, &plan_host);
+    let (mut script, as_root) = match kind {
+        "restart" => restart_script(target),
+        _ => install_script(kind, target, &plan_host),
+    };
     if kind == "uninstall" && purge {
         // After the installer: it keeps the data directory when it has no
         // terminal to ask on. Removed as the owner, so a symlinked parent
@@ -299,6 +302,7 @@ fn start_job(kind: &str, target: &str, purge: bool, t: &L10n) -> UiActionResult 
     let title = match kind {
         "install" => t.common().install(),
         "upgrade" => t.upgrade(),
+        "restart" => t.restart(),
         _ => t.uninstall(),
     };
     let args = match kind {
@@ -310,24 +314,10 @@ fn start_job(kind: &str, target: &str, purge: bool, t: &L10n) -> UiActionResult 
         .run_job(kind, Some(args), Some(title.to_string()))
 }
 
-fn restart(status: &Status) -> Result<(), Error> {
-    let target = status.target.as_str();
-    let script = match target {
-        "system" => RESTART_SYSTEM.to_string(),
-        "openrc" => RESTART_OPENRC.to_string(),
-        "user" => RESTART_USER.to_string(),
-        other => {
-            let user = other.trim_start_matches("user:");
-            if !valid_user(user) {
-                return Err(Error::FailedPrecondition("invalid user".into()));
-            }
-            let q = shq(user);
-            format!(
-                "uid=$(id -u {q})\nrunuser -u {q} -- env XDG_RUNTIME_DIR=/run/user/$uid systemctl --user restart server_box_monitor.service"
-            )
-        }
-    };
-    exec(&script, None, needs_root(target)).map(|_| ())
+/// After a config edit: show the new state, and ask for the restart it needs.
+fn edited(status: &mut Status, t: &L10n) -> Result<UiActionResult, Error> {
+    status.load_config(false)?;
+    Ok(refresh_result(t, status, &status.serve(false)).toast(UiTone::Info, t.restart_required()))
 }
 
 fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error> {
@@ -341,22 +331,22 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
             status.load_config(poll)?;
             let result = refresh_result(t, &status, &status.serve(poll));
             // One read per install; after that a poll cannot repeat a sudo prompt.
-            if poll && stored("pending") != "1" { return Ok(result); }
-            return Ok(match take_initial(&status) {
+            if poll && stored("pending") != "1" {
+                return Ok(result);
+            }
+            Ok(match take_initial(&status) {
                 Some(password) => result.set("initialPassword", password),
                 None => result,
-            });
+            })
         }
-        "start_uninstall" => return Ok(start_job("uninstall", &status.target, Payload(args).bool("purge"), t)),
-        "upgrade" => return Ok(start_job("upgrade", &status.target, false, t)),
-        "reset_password" => return reset_password(&status, args, t),
-        "restart" => {
-            restart(&status)?;
-            return Ok(UiActionResult::new().toast(UiTone::Success, t.done()));
-        }
+        "start_uninstall" => Ok(start_job("uninstall", &status.target, Payload(args).bool("purge"), t)),
+        "upgrade" => Ok(start_job("upgrade", &status.target, false, t)),
+        "reset_password" => reset_password(&status, args, t),
+        "restart" => Ok(start_job("restart", &status.target, false, t)),
         "set_insecure" => {
             let on = args["insecure"].as_bool().ok_or_else(|| Error::InvalidArgument("insecure".into()))?;
             edit_config(&status, |text| set_insecure(text, on))?;
+            edited(&mut status, t)
         }
         "set_host" => {
             let host = Payload(args).str("host");
@@ -372,6 +362,7 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
                 }
             }
             edit_config(&status, |text| set_host(text, host))?;
+            edited(&mut status, t)
         }
         "serve_on" | "serve_off" => {
             status.load_config(false)?;
@@ -384,12 +375,10 @@ fn manage(action: &str, args: &Value, t: &L10n) -> Result<UiActionResult, Error>
                 _ => return Ok(refresh_result(t, &status, &serve).toast(UiTone::Warning, t.common().failed())),
             };
             exec(&script, None, true)?;
-            return Ok(refresh_result(t, &status, &status.serve(false)).close_sheet().toast(UiTone::Success, t.done()));
+            Ok(refresh_result(t, &status, &status.serve(false)).close_sheet().toast(UiTone::Success, t.done()))
         }
-        _ => return Ok(UiActionResult::new()),
+        _ => Ok(UiActionResult::new()),
     }
-    status.load_config(false)?;
-    Ok(refresh_result(t, &status, &status.serve(false)).toast(UiTone::Info, t.restart_required()))
 }
 
 fn handle(action_id: &str, payload: &str) -> Result<UiActionResult, Error> {
@@ -454,6 +443,10 @@ impl bindings::exports::shy::monitor_manager::jobs::Guest for Plugin {
 
     fn upgrade(mode: String) -> Result<String, Error> {
         run_job("upgrade", &mode, false, &t())
+    }
+
+    fn restart(mode: String) -> Result<String, Error> {
+        run_job("restart", &mode, false, &t())
     }
 }
 
